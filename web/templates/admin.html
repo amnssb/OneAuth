@@ -879,6 +879,13 @@
                     <input id="editTargetGroupID" type="text" placeholder="例如: 87654321">
                 </div>
             </div>
+            <div class="form-group">
+                <label>ID Token 签名 <span class="label-hint">默认 RS256。ML-DSA-65 只给明确支持的客户端</span></label>
+                <div class="input-wrapper">
+                    <span class="input-icon">🔏</span>
+                    <select id="editSigningAlg"><option value="RS256">RS256（默认）</option><option value="ML-DSA-65">ML-DSA-65（后量子）</option></select>
+                </div>
+            </div>
             <div class="modal-actions">
                 <button class="btn btn-secondary" onclick="closeEditModal()">取消</button>
                 <button class="btn btn-primary" onclick="withBusy(this, saveClientEdit)"><span>保存修改</span></button>
@@ -937,7 +944,7 @@
                         <span class="nav-pill" id="clientCountPill">0</span>
                     </a>
                     <a onclick="switchNav(this, 'bot')">
-                        <div class="nav-link-content"><span class="icon">🤖</span> OneBot 节点</div>
+                        <div class="nav-link-content"><span class="icon">🤖</span> 机器人接入</div>
                     </a>
                     <a onclick="switchNav(this, 'audit')">
                         <div class="nav-link-content"><span class="icon">📋</span> 审计日志</div>
@@ -1288,6 +1295,13 @@
                                 <input id="newTargetGroupID" type="text" placeholder="例如: 87654321">
                             </div>
                         </div>
+                        <div class="form-group">
+                            <label>ID Token 签名 <span class="label-hint">默认 RS256，兼容现有 OIDC 客户端</span></label>
+                            <div class="input-wrapper">
+                                <span class="input-icon">🔏</span>
+                                <select id="newSigningAlg"><option value="RS256">RS256（默认）</option><option value="ML-DSA-65">ML-DSA-65（后量子，需客户端支持）</option></select>
+                            </div>
+                        </div>
                     </div>
                     <div style="display:flex; justify-content:flex-end;">
                         <button class="btn btn-primary" onclick="withBusy(this, createClient)">
@@ -1314,8 +1328,8 @@
             <div id="page-bot" class="hidden">
                 <div class="page-header">
                     <div class="page-header-text">
-                        <h2>🤖 OneBot 机器人连接配置</h2>
-                        <p>设置群聊验证码监听规则、NapCatQQ 反向 WebSocket 鉴权凭证及超时时效。</p>
+                        <h2>🤖 机器人接入</h2>
+                        <p>OneBot / NapCat 保持可用。官方 QQ 机器人和 Telegram 走同一套验证码，身份不会被写成 QQ 号。</p>
                     </div>
                 </div>
 
@@ -1383,6 +1397,13 @@
                             </div>
                         </div>
                         <div class="form-group">
+                            <label>对外 Issuer 根地址 <span class="label-hint">留空则使用请求 Host；配置后忽略 Host 头</span></label>
+                            <div class="input-wrapper">
+                                <span class="input-icon">🔗</span>
+                                <input id="publicBaseUrl" type="text" placeholder="https://auth.example.com">
+                            </div>
+                        </div>
+                        <div class="form-group">
                             <label>群成员二次核验 <span class="label-hint">核销前反查 QQ 是否在群内</span></label>
                             <div class="input-wrapper">
                                 <span class="input-icon">✅</span>
@@ -1395,8 +1416,120 @@
                     </div>
                     <div style="display:flex; justify-content:flex-end;">
                         <button class="btn btn-primary" onclick="withBusy(this, () => saveSettings('bot'))">
-                            <span>💾 保存 Bot 配置</span>
+                            <span>💾 保存 OneBot 配置</span>
                         </button>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-title-box">
+                            <span class="card-icon">🐧</span>
+                            <div>
+                                <div class="card-title">QQ 官方机器人</div>
+                                <div class="card-desc">开放平台 AppID / Secret。Webhook 回调 <code>/webhook/qq</code>，或使用官方 WebSocket 网关。群 openid 不是 QQ 群号。</div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="form-grid">
+                        <div class="form-group">
+                            <label>启用</label>
+                            <div class="input-wrapper"><span class="input-icon">⏻</span>
+                                <select id="qqBotEnabled"><option value="false">关闭</option><option value="true">开启</option></select>
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label>接入方式</label>
+                            <div class="input-wrapper"><span class="input-icon">🔌</span>
+                                <select id="qqBotMode"><option value="webhook">Webhook 回调</option><option value="websocket">WebSocket 网关</option><option value="both">两者都开</option></select>
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label>AppID</label>
+                            <div class="input-wrapper"><span class="input-icon">#</span>
+                                <input id="qqBotAppId" type="text" placeholder="机器人 AppID" autocomplete="off">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label>App Secret <span class="label-hint">同时用于取 access_token 和回调 Ed25519</span></label>
+                            <div class="input-wrapper"><span class="input-icon">🔐</span>
+                                <input id="qqBotSecret" type="password" placeholder="至少 16 字符" autocomplete="off">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label>群 openid <span class="label-hint">只核销这个官方群</span></label>
+                            <div class="input-wrapper"><span class="input-icon">👥</span>
+                                <input id="qqBotGroup" type="text" placeholder="group_openid" autocomplete="off">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label>沙箱</label>
+                            <div class="input-wrapper"><span class="input-icon">🧪</span>
+                                <select id="qqBotSandbox"><option value="false">正式环境</option><option value="true">沙箱</option></select>
+                            </div>
+                        </div>
+                    </div>
+                    <div style="display:flex; justify-content:flex-end;">
+                        <button class="btn btn-primary" onclick="withBusy(this, () => saveSettings('qqbot'))"><span>💾 保存官方 QQ 配置</span></button>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-title-box">
+                            <span class="card-icon">✈️</span>
+                            <div>
+                                <div class="card-title">Telegram 机器人</div>
+                                <div class="card-desc">BotFather 的 token。长轮询不需要公网回调；Webhook 使用 <code>/webhook/telegram</code> 和 Secret Token。</div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="form-grid">
+                        <div class="form-group">
+                            <label>启用</label>
+                            <div class="input-wrapper"><span class="input-icon">⏻</span>
+                                <select id="tgEnabled"><option value="false">关闭</option><option value="true">开启</option></select>
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label>接入方式</label>
+                            <div class="input-wrapper"><span class="input-icon">🔌</span>
+                                <select id="tgMode"><option value="polling">长轮询 getUpdates</option><option value="webhook">Webhook</option></select>
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label>Bot Token</label>
+                            <div class="input-wrapper"><span class="input-icon">🔐</span>
+                                <input id="tgToken" type="password" placeholder="123456:AA..." autocomplete="off">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label>机器人用户名 <span class="label-hint">登录页展示，不带 @</span></label>
+                            <div class="input-wrapper"><span class="input-icon">@</span>
+                                <input id="tgUsername" type="text" placeholder="my_auth_bot" autocomplete="off">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label>允许私聊机器人</label>
+                            <div class="input-wrapper"><span class="input-icon">💬</span>
+                                <select id="tgPrivate"><option value="true">允许</option><option value="false">不允许</option></select>
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label>群 / 频道 chat id <span class="label-hint">可空；超级群一般是负数</span></label>
+                            <div class="input-wrapper"><span class="input-icon">👥</span>
+                                <input id="tgChat" type="text" placeholder="-1001234567890" autocomplete="off">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label>Webhook Secret <span class="label-hint">Webhook 模式必填，至少 16 字符</span></label>
+                            <div class="input-wrapper"><span class="input-icon">🛡️</span>
+                                <input id="tgSecret" type="password" placeholder="随机字符串" autocomplete="off">
+                            </div>
+                        </div>
+                    </div>
+                    <div style="display:flex; justify-content:flex-end;">
+                        <button class="btn btn-primary" onclick="withBusy(this, () => saveSettings('telegram'))"><span>💾 保存 Telegram 配置</span></button>
                     </div>
                 </div>
             </div>
@@ -1662,6 +1795,20 @@
             $('codeTtl').value = s.code_ttl || '180';
             $('wsIpAllowlist').value = s.onebot_ws_ip_allowlist || '';
             $('verifyMember').value = s.onebot_verify_member === 'true' ? 'true' : 'false';
+            $('publicBaseUrl').value = s.public_base_url || '';
+            $('qqBotEnabled').value = s.qq_bot_enabled === 'true' ? 'true' : 'false';
+            $('qqBotMode').value = s.qq_bot_mode || 'webhook';
+            $('qqBotAppId').value = s.qq_bot_app_id || '';
+            $('qqBotSecret').value = s.qq_bot_secret || '';
+            $('qqBotGroup').value = s.qq_bot_group_openid || '';
+            $('qqBotSandbox').value = s.qq_bot_sandbox === 'true' ? 'true' : 'false';
+            $('tgEnabled').value = s.telegram_enabled === 'true' ? 'true' : 'false';
+            $('tgMode').value = s.telegram_mode || 'polling';
+            $('tgToken').value = s.telegram_bot_token || '';
+            $('tgUsername').value = s.telegram_bot_username || '';
+            $('tgPrivate').value = s.telegram_allow_private === 'false' ? 'false' : 'true';
+            $('tgChat').value = s.telegram_chat_id || '';
+            $('tgSecret').value = s.telegram_webhook_secret || '';
             $('demoEnabled').value = s.demo_enabled === 'false' ? 'false' : 'true';
             $('updateCheckUrl').value = s.update_check_url || 'https://api.github.com/repos/amnssb/OneAuth/releases/latest';
             $('updateProxy').value = s.update_proxy || '';
@@ -1691,7 +1838,25 @@
             onebot_token: $('botToken').value,
             code_ttl: $('codeTtl').value,
             onebot_ws_ip_allowlist: $('wsIpAllowlist').value,
-            onebot_verify_member: $('verifyMember').value
+            onebot_verify_member: $('verifyMember').value,
+            public_base_url: $('publicBaseUrl').value.trim()
+        };
+        const qqbot = {
+            qq_bot_enabled: $('qqBotEnabled').value,
+            qq_bot_mode: $('qqBotMode').value,
+            qq_bot_app_id: $('qqBotAppId').value.trim(),
+            qq_bot_secret: $('qqBotSecret').value.trim(),
+            qq_bot_group_openid: $('qqBotGroup').value.trim(),
+            qq_bot_sandbox: $('qqBotSandbox').value
+        };
+        const telegram = {
+            telegram_enabled: $('tgEnabled').value,
+            telegram_mode: $('tgMode').value,
+            telegram_bot_token: $('tgToken').value.trim(),
+            telegram_bot_username: $('tgUsername').value.trim(),
+            telegram_allow_private: $('tgPrivate').value,
+            telegram_chat_id: $('tgChat').value.trim(),
+            telegram_webhook_secret: $('tgSecret').value.trim()
         };
         const demo = {
             demo_enabled: $('demoEnabled').value
@@ -1707,10 +1872,12 @@
             }
         }
         const body = scope === 'bot' ? bot
+            : scope === 'qqbot' ? qqbot
+            : scope === 'telegram' ? telegram
             : scope === 'appearance' ? appearance
             : scope === 'demo' ? demo
             : scope === 'update' ? update
-            : Object.assign({}, appearance, bot, demo, update);
+            : Object.assign({}, appearance, bot, qqbot, telegram, demo, update);
         await apiFetch('/api/admin/settings', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
@@ -1808,13 +1975,14 @@
         const postLogout = $('newPostLogoutURIs').value.trim();
         const slug = $('newIssuerSlug').value.trim().toLowerCase();
         const gid = $('newTargetGroupID').value.trim();
+        const alg = $('newSigningAlg').value || 'RS256';
         if (!name || !uris) throw new Error('请填写应用名称和回调地址');
         if (!slug) throw new Error('请填写 Issuer 标识 (slug)');
 
         const data = await apiFetch('/api/admin/clients', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ client_name: name, redirect_uris: uris, post_logout_redirect_uris: postLogout, issuer_slug: slug, target_group_id: gid })
+            body: JSON.stringify({ client_name: name, redirect_uris: uris, post_logout_redirect_uris: postLogout, issuer_slug: slug, target_group_id: gid, token_signing_alg: alg })
         });
         $('newClientName').value = '';
         $('newRedirectURIs').value = '';
@@ -1921,6 +2089,7 @@
         $('editPromptText').value = c.prompt_text || '';
         $('editCustomCss').value = c.custom_css || '';
         $('editTargetGroupID').value = c.target_group_id || '';
+        $('editSigningAlg').value = c.token_signing_alg === 'ML-DSA-65' ? 'ML-DSA-65' : 'RS256';
         $('editModal').classList.remove('hidden');
     }
 
@@ -1939,7 +2108,8 @@
             background_url: $('editBgUrl').value,
             prompt_text: $('editPromptText').value,
             custom_css: $('editCustomCss').value,
-            target_group_id: $('editTargetGroupID').value
+            target_group_id: $('editTargetGroupID').value,
+            token_signing_alg: $('editSigningAlg').value || 'RS256'
         };
         await apiFetch('/api/admin/clients/' + encodeURIComponent(editClientId), {
             method: 'PUT',

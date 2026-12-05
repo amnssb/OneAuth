@@ -23,13 +23,19 @@ import (
 	"syscall"
 	"time"
 
+	"path/filepath"
+
 	"oneauth/internal/admin"
+	"oneauth/internal/bot"
 	"oneauth/internal/csp"
 	"oneauth/internal/database"
 	"oneauth/internal/identity"
 	"oneauth/internal/oidc"
 	"oneauth/internal/onebot"
+	"oneauth/internal/pqc"
+	"oneauth/internal/qqbot"
 	"oneauth/internal/session"
+	"oneauth/internal/telegram"
 	"oneauth/internal/version"
 	"oneauth/web"
 )
@@ -51,6 +57,17 @@ func main() {
 	if _, err := database.InitDB(dbPath); err != nil {
 		log.Fatalf("[启动失败] 数据库初始化异常: %v", err)
 	}
+	kekPath := getEnv("ONEAUTH_KEK_PATH", "")
+	if kekPath == "" {
+		kekPath = filepath.Join(filepath.Dir(dbPath), "oneauth_kek")
+	}
+	if err := pqc.Init(kekPath); err != nil {
+		log.Fatalf("[启动失败] 静态机密保护初始化失败: %v", err)
+	}
+	seedBotSettings()
+	if err := database.ProtectAtRest(); err != nil {
+		log.Fatalf("[启动失败] 机密落盘封装失败: %v", err)
+	}
 
 	// 跨版本更新 / 重启无感接力：从 SQLite 恢复未过期业务会话与管理令牌
 	_, _ = session.DefaultManager.RestoreStateFromDB()
@@ -66,8 +83,10 @@ func main() {
 	// 管理后台 API
 	admin.RegisterRoutes(mux)
 
-	// OneBot 反向 WebSocket
+	// OneBot 反向 WebSocket，以及官方 QQ / Telegram 的 Webhook。
 	mux.HandleFunc("/ws/onebot", onebot.HandleWebSocket)
+	qqbot.Register(mux)
+	telegram.Register(mux)
 
 	// 嵌入式前端资源
 	tmplFS, err := fs.Sub(web.EmbeddedFS, "templates")
@@ -121,6 +140,18 @@ func main() {
 		ttlStr := database.GetSetting("code_ttl", "180")
 		ttl, _ := strconv.Atoi(ttlStr)
 
+		if !oidc.BrowserOK(r, sess) {
+			http.Error(w, "请从业务系统重新发起登录", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		hints := bot.LoginHints(
+			sess.GroupID,
+			sess.OfficialGroup,
+			sess.TelegramChat,
+			sess.TelegramAllowPrivate,
+			database.GetSetting("telegram_bot_username", ""),
+		)
 		data := map[string]interface{}{
 			"SessionID":     sess.SessionID,
 			"VerifyCode":    sess.VerifyCode,
@@ -131,9 +162,8 @@ func main() {
 			"CustomCSS":     template.CSS(customCSS),
 			"TTL":           ttl,
 			"Version":       version.Version,
-			// 登录页当前仅 QQ 一条核销通道；多平台接入后这里按会话可用的
-			// 通道动态展示各平台说明。
-			"PlatformLabel": identity.Label(identity.ProviderQQ),
+			"PlatformLabel": "已配置的渠道",
+			"Channels":      hints,
 		}
 		var buf bytes.Buffer
 		if err := loginTmpl.Execute(&buf, data); err != nil {
@@ -182,6 +212,13 @@ func main() {
 	log.Printf("🔗 统一根 Issuer 发现 → http://localhost:%s/.well-known/openid-configuration\n", port)
 	log.Printf("🔗 租户应用发现（多 Issuer）→ http://localhost:%s/{issuer_slug}/.well-known/openid-configuration\n", port)
 	log.Printf("🤖 OneBot WS → ws://localhost:%s/ws/onebot\n", port)
+	log.Printf("🤖 官方 QQ Webhook → http://localhost:%s/webhook/qq\n", port)
+	log.Printf("🤖 Telegram Webhook → http://localhost:%s/webhook/telegram\n", port)
+
+	botCtx, botCancel := context.WithCancel(context.Background())
+	defer botCancel()
+	go qqbot.Run(botCtx)
+	go telegram.Run(botCtx)
 
 	// 显式配置 Server：ReadHeaderTimeout 防 Slowloris 慢连接占用；
 	// 不设 WriteTimeout（会掐断 SSE 长连接），空闲回收交给 IdleTimeout。
@@ -202,6 +239,7 @@ func main() {
 		signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 		<-stop
 		log.Println("🛑 收到退出信号，正在保存瞬态会话并优雅停机...")
+		botCancel()
 		_ = session.DefaultManager.SaveStateToDB()
 		_ = admin.SaveAdminSessions()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -258,6 +296,32 @@ func demoSecurityHeaders(w http.ResponseWriter) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-store")
+}
+
+func seedBotSettings() {
+	seed := func(key, env string) {
+		val := strings.TrimSpace(os.Getenv(env))
+		if val == "" || strings.TrimSpace(database.GetSetting(key, "")) != "" {
+			return
+		}
+		if err := database.SetSetting(key, val); err != nil {
+			log.Printf("[启动] 写入 %s 失败: %v", key, err)
+		}
+	}
+	seed("public_base_url", "PUBLIC_BASE_URL")
+	seed("qq_bot_enabled", "QQ_BOT_ENABLED")
+	seed("qq_bot_app_id", "QQ_BOT_APP_ID")
+	seed("qq_bot_secret", "QQ_BOT_SECRET")
+	seed("qq_bot_group_openid", "QQ_BOT_GROUP_OPENID")
+	seed("qq_bot_mode", "QQ_BOT_MODE")
+	seed("qq_bot_sandbox", "QQ_BOT_SANDBOX")
+	seed("telegram_enabled", "TELEGRAM_ENABLED")
+	seed("telegram_bot_token", "TELEGRAM_BOT_TOKEN")
+	seed("telegram_chat_id", "TELEGRAM_CHAT_ID")
+	seed("telegram_allow_private", "TELEGRAM_ALLOW_PRIVATE")
+	seed("telegram_mode", "TELEGRAM_MODE")
+	seed("telegram_webhook_secret", "TELEGRAM_WEBHOOK_SECRET")
+	seed("telegram_bot_username", "TELEGRAM_BOT_USERNAME")
 }
 
 func getEnv(key, defaultVal string) string {
@@ -661,6 +725,7 @@ func handleDemoCallback(w http.ResponseWriter, r *http.Request) {
 	tokenForm := url.Values{}
 	tokenForm.Set("grant_type", "authorization_code")
 	tokenForm.Set("code", code)
+	tokenForm.Set("redirect_uri", fmt.Sprintf("%s://%s/demo/callback", currentScheme(r), r.Host))
 	tokenForm.Set("client_id", demoClientID)
 	tokenForm.Set("client_secret", demoClientSecret)
 
@@ -762,15 +827,15 @@ func handleDemoCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 解析 JWT payload 展示 QQ 信息
-	var qqNumber string
+	var qqNumber, provider, displayName string
 	if parts := strings.Split(idToken, "."); len(parts) >= 2 {
 		payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 		if err == nil {
 			var claims map[string]interface{}
 			if err := json.Unmarshal(payloadBytes, &claims); err == nil {
-				if sub, ok := claims["sub"].(string); ok {
-					qqNumber = sub
-				}
+				qqNumber, _ = claims["sub"].(string)
+				provider, _ = claims["identity_provider"].(string)
+				displayName, _ = claims["name"].(string)
 			}
 		}
 	}
@@ -806,14 +871,31 @@ func handleDemoCallback(w http.ResponseWriter, r *http.Request) {
 	// `"><img ...>` 会原样进入 qq-badge 与头像 URL，与管理台同源
 	// 时可窃取 localStorage 会话。先做纯数字校验（QQ 号只能是
 	// 5~20 位数字），再对输出做 HTML 转义与 URL 编码，两道关。
-	if !isNumericQQ(qqNumber) {
+	if provider == "" || provider == identity.ProviderQQ {
+		if !isNumericQQ(qqNumber) {
+			demoSecurityHeaders(w)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("身份解析失败：无效的 QQ 用户身份"))
+			return
+		}
+	} else if qqNumber == "" || strings.ContainsAny(qqNumber, "<>\"' \t\r\n") {
 		demoSecurityHeaders(w)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte("身份解析失败：无效的 QQ 用户身份"))
+		_, _ = w.Write([]byte("身份解析失败：无效的用户身份"))
 		return
 	}
-	avatarURL := fmt.Sprintf("https://q1.qlogo.cn/g?b=qq&nk=%s&s=640", url.QueryEscape(qqNumber))
+	label := identity.Label(provider)
+	if displayName == "" {
+		displayName = qqNumber
+	}
+	avatarURL := "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+	badge := label + ": " + displayName
+	if provider == "" || provider == identity.ProviderQQ {
+		avatarURL = fmt.Sprintf("https://q1.qlogo.cn/g?b=qq&nk=%s&s=640", url.QueryEscape(qqNumber))
+		badge = "QQ: " + qqNumber
+	}
 
 	demoSecurityHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -901,13 +983,13 @@ func handleDemoCallback(w http.ResponseWriter, r *http.Request) {
     <div class="result-card">
         <img class="avatar" src="%s" alt="Avatar">
         <h1>登录授权成功！</h1>
-        <div class="qq-badge">QQ: %s</div>
+        <div class="qq-badge">%s</div>
         <p style="font-size:0.9rem; margin-bottom:14px;">业务系统已成功通过 OIDC 协议换取到 RS256 JWT Token：</p>
         <div class="raw-box">%s</div>
         <a class="btn-again" href="/demo">🔄 重新发起测试</a>
     </div>
 </body>
-</html>`, template.HTMLEscapeString(avatarURL), template.HTMLEscapeString(qqNumber), template.HTMLEscapeString(string(body)))
+</html>`, template.HTMLEscapeString(avatarURL), template.HTMLEscapeString(badge), template.HTMLEscapeString(string(body)))
 
 	_, _ = w.Write([]byte(html))
 }

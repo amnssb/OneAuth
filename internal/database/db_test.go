@@ -113,12 +113,12 @@ func TestValidateSlug(t *testing.T) {
 		{"acme", false},
 		{"gitea-team", false},
 		{"a1", false},
-		{"a", true},           // 太短
-		{"-abc", true},        // 以短横线开头
-		{"Abc", true},         // 大写
-		{"admin", true},       // 保留字
-		{"demo", true},        // 保留字
-		{"with space", true},  // 空格
+		{"a", true},          // 太短
+		{"-abc", true},       // 以短横线开头
+		{"Abc", true},        // 大写
+		{"admin", true},      // 保留字
+		{"demo", true},       // 保留字
+		{"with space", true}, // 空格
 		{"toolongtoolongtoolongtoolongtoolong", true}, // 超长
 	}
 	for _, tc := range cases {
@@ -134,7 +134,7 @@ func TestTenantKeyLifecycle(t *testing.T) {
 	initTestDB(t)
 
 	grace := time.Hour
-	if err := InsertTenantKey("acme", "kid-1", "PEM1"); err != nil {
+	if err := InsertTenantKey("acme", "kid-1", "PEM1", "RS256"); err != nil {
 		t.Fatalf("insert key: %v", err)
 	}
 	if row, ok := ActiveTenantKey("acme"); !ok || row.Kid != "kid-1" {
@@ -145,7 +145,7 @@ func TestTenantKeyLifecycle(t *testing.T) {
 	if err := RetireActiveTenantKeys("acme"); err != nil {
 		t.Fatalf("retire: %v", err)
 	}
-	if err := InsertTenantKey("acme", "kid-2", "PEM2"); err != nil {
+	if err := InsertTenantKey("acme", "kid-2", "PEM2", "RS256"); err != nil {
 		t.Fatalf("insert new key: %v", err)
 	}
 	if row, ok := ActiveTenantKey("acme"); !ok || row.Kid != "kid-2" {

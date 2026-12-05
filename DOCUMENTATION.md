@@ -10,7 +10,7 @@
 
 ### 1.1 业务目标
 OneAuth 旨在解决中小型私有 Web 应用（如 Gitea, Nextcloud, Grafana 等）需要集成 QQ 登录，但无法/难以申请官方腾讯开放平台开发者资格的痛点。
-通过将“用户在指定 QQ 群内发送 6 位一次性验证码”作为鉴权机制，由 OneBot (NapCatQQ) 反向 WebSocket 捕获群消息，实现 QQ 身份绑定与标准 OIDC 授权码协议签发。
+通过将“用户发送 6 位一次性验证码”作为鉴权机制完成身份绑定，并签发标准 OIDC 授权码。QQ 群消息仍可由 OneBot (NapCatQQ) 反向 WebSocket 捕获；也可以改用 QQ 官方机器人（Webhook 或 WebSocket）或 Telegram 机器人。官方机器人和 Telegram 的 `sub` 不会被写成 QQ 号。默认 JWT 算法仍是 RS256，JWKS 同时公布可选的 ML-DSA-65 密钥。
 
 ### 1.2 关键约束
 1. **纯单二进制**: 前端静态文件（HTML/CSS/JS/图标）全部利用 `//go:embed` 打包，部署零外部依赖。

@@ -2,8 +2,10 @@ package database
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"regexp"
@@ -11,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"oneauth/internal/pqc"
 
 	_ "modernc.org/sqlite"
 )
@@ -191,7 +195,7 @@ func migrate() error {
 	}
 	colRows.Close()
 
-	for _, col := range []string{"display_name", "background_url", "prompt_text", "custom_css", "target_group_id", "post_logout_redirect_uris"} {
+	for _, col := range []string{"display_name", "background_url", "prompt_text", "custom_css", "target_group_id", "post_logout_redirect_uris", "token_signing_alg"} {
 		if !existing[col] {
 			if _, err := WriteDB.Exec("ALTER TABLE oidc_clients ADD COLUMN " + col + " TEXT"); err != nil {
 				return err
@@ -217,6 +221,50 @@ func migrate() error {
 		return err
 	}
 
+	keyCols := map[string]bool{}
+	keyRows, err := WriteDB.Query("PRAGMA table_info(tenant_keys)")
+	if err != nil {
+		return err
+	}
+	for keyRows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull, pk int
+		var dflt interface{}
+		if err := keyRows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err == nil {
+			keyCols[name] = true
+		}
+	}
+	keyRows.Close()
+	if !keyCols["alg"] {
+		if _, err := WriteDB.Exec("ALTER TABLE tenant_keys ADD COLUMN alg TEXT DEFAULT 'RS256'"); err != nil {
+			return err
+		}
+	}
+
+	rtCols := map[string]bool{}
+	rtRows, err := WriteDB.Query("PRAGMA table_info(refresh_tokens)")
+	if err != nil {
+		return err
+	}
+	for rtRows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull, pk int
+		var dflt interface{}
+		if err := rtRows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err == nil {
+			rtCols[name] = true
+		}
+	}
+	rtRows.Close()
+	for _, col := range []string{"display_name", "username"} {
+		if !rtCols[col] {
+			if _, err := WriteDB.Exec("ALTER TABLE refresh_tokens ADD COLUMN " + col + " TEXT"); err != nil {
+				return err
+			}
+		}
+	}
+
 	// 迁移 transient_sessions_backup 列
 	sessCols := map[string]bool{}
 	sessRows, err := WriteDB.Query("PRAGMA table_info(transient_sessions_backup)")
@@ -232,7 +280,7 @@ func migrate() error {
 		}
 		sessRows.Close()
 	}
-	for _, col := range []string{"nonce", "scopes", "code_challenge_method", "issuer_slug"} {
+	for _, col := range []string{"nonce", "scopes", "code_challenge_method", "issuer_slug", "browser_secret", "official_group", "telegram_chat", "telegram_allow_private", "display_name", "username"} {
 		if !sessCols[col] {
 			if _, err := WriteDB.Exec("ALTER TABLE transient_sessions_backup ADD COLUMN " + col + " TEXT"); err != nil {
 				return err
@@ -261,6 +309,7 @@ var reservedSlugs = map[string]bool{
 	"userinfo": true, "well-known": true, "callback": true,
 	"health": true, "assets": true, "oneauth": true,
 	"revoke": true, "introspect": true, "logout": true,
+	"webhook": true,
 }
 
 // ValidateSlug 校验管理后台传入的 issuer_slug 是否合法：格式符合
@@ -368,6 +417,9 @@ func initSettingsCache() {
 		for rows.Next() {
 			var k, v string
 			if err := rows.Scan(&k, &v); err == nil {
+				if opened, err := pqc.Open(v); err == nil {
+					v = opened
+				}
 				m[k] = v
 			}
 		}
@@ -394,14 +446,79 @@ func GetSetting(key, defaultVal string) string {
 	return defaultVal
 }
 
+// ProtectAtRest 把仍以明文落在 SQLite 里的机器人密钥和签名私钥封装起来。
+// 进程内缓存继续保存明文，业务代码不用关心封装格式。
+func ProtectAtRest() error {
+	if !pqc.Enabled() {
+		return nil
+	}
+	for _, key := range []string{"onebot_token", "qq_bot_secret", "telegram_bot_token", "telegram_webhook_secret"} {
+		var raw string
+		err := WriteDB.QueryRow("SELECT setting_value FROM system_settings WHERE setting_key = ?", key).Scan(&raw)
+		if err != nil || raw == "" || strings.HasPrefix(raw, "xwing1:") {
+			continue
+		}
+		if err := SetSetting(key, raw); err != nil {
+			return err
+		}
+	}
+	rows, err := WriteDB.Query("SELECT slug, kid, private_pem FROM tenant_keys")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type keyRow struct{ slug, kid, pem string }
+	var pending []keyRow
+	for rows.Next() {
+		var row keyRow
+		if err := rows.Scan(&row.slug, &row.kid, &row.pem); err != nil {
+			return err
+		}
+		if row.pem != "" && !strings.HasPrefix(row.pem, "xwing1:") {
+			pending = append(pending, row)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, row := range pending {
+		sealed, err := pqc.Seal(row.pem)
+		if err != nil {
+			return err
+		}
+		if _, err := WriteDB.Exec("UPDATE tenant_keys SET private_pem = ? WHERE slug = ? AND kid = ?", sealed, row.slug, row.kid); err != nil {
+			return err
+		}
+	}
+	initSettingsCache()
+	return nil
+}
+
+func isSensitiveSetting(key string) bool {
+	switch key {
+	case "onebot_token", "qq_bot_secret", "telegram_bot_token", "telegram_webhook_secret":
+		return true
+	default:
+		return false
+	}
+}
+
 func SetSetting(key, val string) error {
+	stored := val
+	if isSensitiveSetting(key) {
+		sealed, err := pqc.Seal(val)
+		if err != nil {
+			return err
+		}
+		stored = sealed
+	}
 	_, err := WriteDB.Exec(`
 		INSERT INTO system_settings (setting_key, setting_value, updated_at)
 		VALUES (?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(setting_key) DO UPDATE SET
 		setting_value = excluded.setting_value,
 		updated_at = CURRENT_TIMESTAMP
-	`, key, val)
+	`, key, stored)
 	if err != nil {
 		return err
 	}
@@ -522,28 +639,58 @@ func SetClientIssuerSlug(clientID, slug string) error {
 
 // ---- tenant_keys：按 issuer_slug 隔离的签名密钥管理 ----
 
-// TenantKeyRow 是 tenant_keys 一行的只读快照，PrivatePEM 为 PKCS1 PEM 编码。
+// TenantKeyRow 是 tenant_keys 一行的只读快照。PrivatePEM 为解封后的 PEM，
+// Alg 为 RS256 或 ML-DSA-65。
 type TenantKeyRow struct {
 	Kid        string
 	PrivatePEM string
+	Alg        string
 	CreatedAt  string
 }
 
 // ActiveTenantKey 返回某租户当前在用（retired_at 为空）的签名密钥；
 // 理论上每个 slug 至多一条在用记录，异常情况下取最新创建的一条兜底。
 func ActiveTenantKey(slug string) (TenantKeyRow, bool) {
+	return ActiveTenantKeyAlg(slug, "RS256")
+}
+
+// ActiveTenantKeyAlg 返回某租户当前在用的指定算法密钥。
+func ActiveTenantKeyAlg(slug, alg string) (TenantKeyRow, bool) {
+	if alg == "" {
+		alg = "RS256"
+	}
 	var row TenantKeyRow
 	err := DB.QueryRow(
-		"SELECT kid, private_pem, created_at FROM tenant_keys WHERE slug = ? AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1",
-		slug,
-	).Scan(&row.Kid, &row.PrivatePEM, &row.CreatedAt)
-	return row, err == nil
+		`SELECT kid, private_pem, COALESCE(alg, 'RS256'), created_at
+		 FROM tenant_keys
+		 WHERE slug = ? AND retired_at IS NULL AND COALESCE(alg, 'RS256') = ?
+		 ORDER BY created_at DESC LIMIT 1`,
+		slug, alg,
+	).Scan(&row.Kid, &row.PrivatePEM, &row.Alg, &row.CreatedAt)
+	if err != nil {
+		return row, false
+	}
+	opened, err := pqc.Open(row.PrivatePEM)
+	if err != nil {
+		log.Printf("[DB] 解封租户密钥失败 slug=%s kid=%s: %v", slug, row.Kid, err)
+		return TenantKeyRow{}, false
+	}
+	row.PrivatePEM = opened
+	return row, true
 }
 
 // InsertTenantKey 落盘一把新生成的租户密钥（默认在用状态，retired_at 为空）。
-func InsertTenantKey(slug, kid, privatePEM string) error {
-	_, err := WriteDB.Exec(
-		"INSERT INTO tenant_keys (slug, kid, private_pem) VALUES (?, ?, ?)", slug, kid, privatePEM,
+// alg 为空时按 RS256 记录。私钥在静态保护启用时会被封装。
+func InsertTenantKey(slug, kid, privatePEM, alg string) error {
+	if alg == "" {
+		alg = "RS256"
+	}
+	stored, err := pqc.Seal(privatePEM)
+	if err != nil {
+		return err
+	}
+	_, err = WriteDB.Exec(
+		"INSERT INTO tenant_keys (slug, kid, private_pem, alg) VALUES (?, ?, ?, ?)", slug, kid, stored, alg,
 	)
 	return err
 }
@@ -563,9 +710,9 @@ func RetireActiveTenantKeys(slug string) error {
 func TenantJWKSKeys(slug string, grace time.Duration) ([]TenantKeyRow, error) {
 	cutoff := time.Now().Add(-grace).UTC().Format("2006-01-02 15:04:05")
 	rows, err := DB.Query(
-		`SELECT kid, private_pem, created_at FROM tenant_keys
+		`SELECT kid, private_pem, COALESCE(alg, 'RS256'), created_at FROM tenant_keys
 		 WHERE slug = ? AND (retired_at IS NULL OR retired_at >= ?)
-		 ORDER BY created_at DESC`,
+		 ORDER BY CASE WHEN COALESCE(alg, 'RS256') = 'RS256' THEN 0 ELSE 1 END, created_at DESC`,
 		slug, cutoff,
 	)
 	if err != nil {
@@ -576,8 +723,11 @@ func TenantJWKSKeys(slug string, grace time.Duration) ([]TenantKeyRow, error) {
 	var out []TenantKeyRow
 	for rows.Next() {
 		var r TenantKeyRow
-		if err := rows.Scan(&r.Kid, &r.PrivatePEM, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.Kid, &r.PrivatePEM, &r.Alg, &r.CreatedAt); err != nil {
 			return nil, err
+		}
+		if opened, err := pqc.Open(r.PrivatePEM); err == nil {
+			r.PrivatePEM = opened
 		}
 		out = append(out, r)
 	}
@@ -661,33 +811,54 @@ func GetClientBranding(clientID string) map[string]string {
 // ---- Refresh Tokens ----
 
 type RefreshTokenRow struct {
-	Token      string
-	ClientID   string
-	UserID     string
-	Provider   string
-	Scopes     string
-	IssuerSlug string
-	CreatedAt  string
-	ExpiresAt  time.Time
-	Revoked    bool
+	Token       string
+	ClientID    string
+	UserID      string
+	Provider    string
+	Scopes      string
+	IssuerSlug  string
+	CreatedAt   string
+	ExpiresAt   time.Time
+	Revoked     bool
+	DisplayName string
+	Username    string
 }
 
-func StoreRefreshToken(token, clientID, userID, provider, scopes, issuerSlug string, expiresAt time.Time) error {
+func StoreRefreshToken(token, clientID, userID, provider, scopes, issuerSlug, displayName, username string, expiresAt time.Time) error {
 	_, err := WriteDB.Exec(`
-		INSERT INTO refresh_tokens (token, client_id, user_id, provider, scopes, issuer_slug, expires_at, revoked)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 0)
-	`, token, clientID, userID, provider, scopes, issuerSlug, expiresAt.UTC().Format("2006-01-02 15:04:05"))
+		INSERT INTO refresh_tokens (token, client_id, user_id, provider, scopes, issuer_slug, display_name, username, expires_at, revoked)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+	`, tokenKey(token), clientID, userID, provider, scopes, issuerSlug, displayName, username, expiresAt.UTC().Format("2006-01-02 15:04:05"))
 	return err
 }
 
+func tokenKey(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return "v2:" + hex.EncodeToString(sum[:])
+}
+
 func GetRefreshToken(token string) (*RefreshTokenRow, error) {
+	row, err := getRefreshTokenByStored(tokenKey(token))
+	if err == nil {
+		return row, nil
+	}
+	legacy, legacyErr := getRefreshTokenByStored(token)
+	if legacyErr != nil {
+		return nil, legacyErr
+	}
+	_, _ = WriteDB.Exec("UPDATE refresh_tokens SET token = ? WHERE token = ?", tokenKey(token), token)
+	return legacy, nil
+}
+
+func getRefreshTokenByStored(stored string) (*RefreshTokenRow, error) {
 	var r RefreshTokenRow
 	var revokedInt int
 	var expiresAtStr string
 	err := DB.QueryRow(`
-		SELECT token, client_id, user_id, provider, scopes, issuer_slug, created_at, expires_at, revoked
+		SELECT token, client_id, user_id, provider, scopes, issuer_slug, created_at, expires_at, revoked,
+		       COALESCE(display_name, ''), COALESCE(username, '')
 		FROM refresh_tokens WHERE token = ?
-	`, token).Scan(&r.Token, &r.ClientID, &r.UserID, &r.Provider, &r.Scopes, &r.IssuerSlug, &r.CreatedAt, &expiresAtStr, &revokedInt)
+	`, stored).Scan(&r.Token, &r.ClientID, &r.UserID, &r.Provider, &r.Scopes, &r.IssuerSlug, &r.CreatedAt, &expiresAtStr, &revokedInt, &r.DisplayName, &r.Username)
 	if err != nil {
 		return nil, err
 	}
@@ -701,8 +872,54 @@ func GetRefreshToken(token string) (*RefreshTokenRow, error) {
 }
 
 func RevokeRefreshToken(token string) error {
-	_, err := WriteDB.Exec("UPDATE refresh_tokens SET revoked = 1 WHERE token = ?", token)
+	res, err := WriteDB.Exec("UPDATE refresh_tokens SET revoked = 1 WHERE token = ? AND revoked = 0", tokenKey(token))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	_, err = WriteDB.Exec("UPDATE refresh_tokens SET revoked = 1 WHERE token = ? AND revoked = 0", token)
 	return err
+}
+
+// RotateRefreshToken 在一个事务里吊销旧刷新令牌并写入新令牌。
+// 并发重放只有一个事务能把 revoked 从 0 改成 1。
+func RotateRefreshToken(oldToken, newToken, clientID, userID, provider, scopes, issuerSlug, displayName, username string, expiresAt time.Time) error {
+	tx, err := WriteDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(
+		"UPDATE refresh_tokens SET revoked = 1 WHERE token = ? AND revoked = 0 AND client_id = ? AND issuer_slug = ?",
+		tokenKey(oldToken), clientID, issuerSlug,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		res, err = tx.Exec(
+			"UPDATE refresh_tokens SET revoked = 1 WHERE token = ? AND revoked = 0 AND client_id = ? AND issuer_slug = ?",
+			oldToken, clientID, issuerSlug,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ = res.RowsAffected()
+	}
+	if n != 1 {
+		return fmt.Errorf("refresh token is not active")
+	}
+	_, err = tx.Exec(`
+		INSERT INTO refresh_tokens (token, client_id, user_id, provider, scopes, issuer_slug, display_name, username, expires_at, revoked)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+	`, tokenKey(newToken), clientID, userID, provider, scopes, issuerSlug, displayName, username, expiresAt.UTC().Format("2006-01-02 15:04:05"))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func RevokeClientUserRefreshTokens(clientID, userID string) error {
