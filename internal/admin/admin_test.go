@@ -98,10 +98,7 @@ func TestAdminSessionStoreEviction(t *testing.T) {
 	if _, ok := s.get("live"); !ok {
 		t.Fatal("live token was evicted")
 	}
-	s.mu.RLock()
-	_, deadExists := s.sessions["dead"]
-	s.mu.RUnlock()
-	if deadExists {
+	if _, ok := s.get("dead"); ok {
 		t.Fatal("expired token was not evicted")
 	}
 }
@@ -115,10 +112,8 @@ func TestAdminSessionStoreRenew(t *testing.T) {
 	claim := &adminClaims{Username: "admin", IssuedAt: time.Now().Unix(), Exp: time.Now().Add(ttl).Unix()}
 	s.put("t1", claim)
 	s.renew("t1", claim)
-	s.mu.RLock()
-	renewed := s.sessions["t1"]
-	s.mu.RUnlock()
-	if renewed != claim {
+	renewed, ok := s.get("t1")
+	if !ok || renewed != claim {
 		t.Fatal("fresh session must not be renewed")
 	}
 

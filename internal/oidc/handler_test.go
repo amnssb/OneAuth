@@ -35,7 +35,10 @@ func TestTokenIssuanceQQIdentity(t *testing.T) {
 		"INSERT INTO oidc_clients (client_id, client_secret_hash, client_name, redirect_uris, issuer_slug) VALUES (?, ?, ?, ?, ?)",
 		"t_client", base64.RawURLEncoding.EncodeToString(hash[:]), "t", "http://cb.local/cb", "t-tenant")
 
-	sess, err := session.DefaultManager.CreateSession("t_client", "http://cb.local/cb", "st", "", "777777", 60)
+	sess, err := session.DefaultManager.CreateSessionWithOptions(session.CreateSessionOptions{
+		ClientID: "t_client", RedirectURI: "http://cb.local/cb", State: "st",
+		GroupID: "777777", IssuerSlug: "t-tenant", TTLSeconds: 60,
+	})
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
@@ -50,6 +53,7 @@ func TestTokenIssuanceQQIdentity(t *testing.T) {
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {authCode},
+		"redirect_uri":  {"http://cb.local/cb"},
 		"client_id":     {"t_client"},
 		"client_secret": {"t_secret"},
 	}
@@ -114,7 +118,10 @@ func setupTenantClient(t *testing.T, clientID, secret, slug string) {
 // mintToken 走完整核销流程，返回某租户签发的 id_token。
 func mintToken(t *testing.T, clientID, secret, slug string) string {
 	t.Helper()
-	sess, err := session.DefaultManager.CreateSession(clientID, "http://cb.local/cb", "st", "", "777777", 60)
+	sess, err := session.DefaultManager.CreateSessionWithOptions(session.CreateSessionOptions{
+		ClientID: clientID, RedirectURI: "http://cb.local/cb", State: "st",
+		GroupID: "777777", IssuerSlug: slug, TTLSeconds: 60,
+	})
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
@@ -127,7 +134,8 @@ func mintToken(t *testing.T, clientID, secret, slug string) string {
 	}
 	form := url.Values{
 		"grant_type": {"authorization_code"}, "code": {authCode},
-		"client_id": {clientID}, "client_secret": {secret},
+		"redirect_uri": {"http://cb.local/cb"},
+		"client_id":    {clientID}, "client_secret": {secret},
 	}
 	req := httptest.NewRequest(http.MethodPost, "/"+slug+"/token", strings.NewReader(form.Encode()))
 	req.SetPathValue("slug", slug)
@@ -138,12 +146,16 @@ func mintToken(t *testing.T, clientID, secret, slug string) string {
 		t.Fatalf("mint token for %s failed: %d %s", slug, rec.Code, rec.Body.String())
 	}
 	var resp struct {
-		IDToken string `json:"id_token"`
+		AccessToken string `json:"access_token"`
+		IDToken     string `json:"id_token"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode token: %v", err)
 	}
-	return resp.IDToken
+	if resp.AccessToken == "" {
+		t.Fatal("missing access token")
+	}
+	return resp.AccessToken
 }
 
 // 发现文档必须携带带 slug 前缀的租户 Issuer 与各端点。
@@ -185,8 +197,8 @@ func TestTenantDiscovery(t *testing.T) {
 	}
 }
 
-// 跨租户令牌隔离：A 租户签发的 id_token 拿到 B 租户 userinfo 必须被拒，
-// 拿回 A 租户 userinfo 则成功。
+// 跨租户令牌隔离：A 租户签发的 access token 拿到 B 租户 userinfo 必须被拒，
+// 拿回 A 租户 userinfo 则成功。id_token 不能当 access token 用。
 func TestUserinfoTenantIsolation(t *testing.T) {
 	tmp := t.TempDir()
 	if _, err := database.InitDB(filepath.Join(tmp, "iso.db")); err != nil {
@@ -277,8 +289,9 @@ func TestSessionStatusEndpoint(t *testing.T) {
 		t.Fatalf("create session: %v", err)
 	}
 
-	// 1. Pending 状态
+	// 1. Pending 状态。状态接口要求授权时种下的浏览器 Cookie。
 	req := httptest.NewRequest(http.MethodGet, "/api/session/status?session_id="+sess.SessionID, nil)
+	attachFlowCookie(req, sess)
 	rec := httptest.NewRecorder()
 	handleSessionStatus(rec, req)
 	if rec.Code != http.StatusOK {
@@ -434,6 +447,7 @@ func TestTokenIssuanceAtHashAndRefreshToken(t *testing.T) {
 		Nonce:       "custom_nonce_888",
 		Scopes:      []string{"openid", "profile", "email", "offline_access"},
 		GroupID:     "8888",
+		IssuerSlug:  "",
 		TTLSeconds:  60,
 	})
 	if err != nil {
@@ -453,6 +467,7 @@ func TestTokenIssuanceAtHashAndRefreshToken(t *testing.T) {
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {authCode},
+		"redirect_uri":  {"http://cb.local/cb"},
 		"client_id":     {"flow_client"},
 		"client_secret": {"secret_abc"},
 	}
@@ -549,7 +564,7 @@ func TestRevokeAndIntrospect(t *testing.T) {
 
 	now := time.Now()
 	token := "sample_refresh_token_12345"
-	if err := database.StoreRefreshToken(token, "ri_client", "55555", "qq", "openid profile", "", now.Add(time.Hour)); err != nil {
+	if err := database.StoreRefreshToken(token, "ri_client", "55555", "qq", "openid profile", "", "", "", now.Add(time.Hour)); err != nil {
 		t.Fatalf("store refresh token: %v", err)
 	}
 

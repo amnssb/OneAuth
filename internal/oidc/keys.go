@@ -10,7 +10,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+
 	"oneauth/internal/database"
+	"oneauth/internal/pqc"
 )
 
 // keyRotationGrace 是密钥轮换后旧公钥继续留在 JWKS 中的宽限期：轮换发生
@@ -22,17 +25,33 @@ const keyRotationGrace = 7 * 24 * time.Hour
 // /{slug}/token 都要访问 SQLite 并重新解析 PEM。
 type tenantKeyCache struct {
 	mu          sync.RWMutex
-	private     map[string]*rsa.PrivateKey // slug -> 当前在用私钥
-	kid         map[string]string          // slug -> 当前在用 kid
-	jwksEntries map[string][]jwkEntry      // slug -> 当前在用/宽限期公钥列表
-	jwksExpiry  map[string]time.Time       // slug -> 缓存过期时间
+	private     map[string]*rsa.PrivateKey // slug -> 当前在用 RSA 私钥
+	kid         map[string]string          // slug -> 当前在用 RSA kid
+	mldsa       map[string]*mldsa65.PrivateKey
+	mldsaKid    map[string]string
+	jwksEntries map[string][]jwkEntry // slug -> 当前在用/宽限期公钥列表
+	jwksExpiry  map[string]time.Time  // slug -> 缓存过期时间
 }
 
 var tenantKeys = &tenantKeyCache{
 	private:     make(map[string]*rsa.PrivateKey),
 	kid:         make(map[string]string),
+	mldsa:       make(map[string]*mldsa65.PrivateKey),
+	mldsaKid:    make(map[string]string),
 	jwksEntries: make(map[string][]jwkEntry),
 	jwksExpiry:  make(map[string]time.Time),
+}
+
+// ResetTenantKeyCache 清空进程内密钥缓存。测试在切换临时数据库后调用。
+func ResetTenantKeyCache() {
+	tenantKeys.mu.Lock()
+	defer tenantKeys.mu.Unlock()
+	tenantKeys.private = map[string]*rsa.PrivateKey{}
+	tenantKeys.kid = map[string]string{}
+	tenantKeys.mldsa = map[string]*mldsa65.PrivateKey{}
+	tenantKeys.mldsaKid = map[string]string{}
+	tenantKeys.jwksEntries = map[string][]jwkEntry{}
+	tenantKeys.jwksExpiry = map[string]time.Time{}
 }
 
 func encodePrivatePEM(key *rsa.PrivateKey) string {
@@ -91,13 +110,71 @@ func TenantSigningKey(slug string) (*rsa.PrivateKey, string, error) {
 	return pk, kid, nil
 }
 
+// TenantMLDSAKey 返回某 issuer 当前在用的 ML-DSA-65 私钥。没有则生成。
+func TenantMLDSAKey(slug string) (*mldsa65.PrivateKey, string, error) {
+	if err := ensureMLDSA(slug); err != nil {
+		return nil, "", err
+	}
+	tenantKeys.mu.RLock()
+	defer tenantKeys.mu.RUnlock()
+	sk := tenantKeys.mldsa[slug]
+	if sk == nil {
+		return nil, "", fmt.Errorf("租户 %s 没有 ML-DSA 密钥", slug)
+	}
+	return sk, tenantKeys.mldsaKid[slug], nil
+}
+
+func ensureMLDSA(slug string) error {
+	tenantKeys.mu.RLock()
+	if _, ok := tenantKeys.mldsa[slug]; ok {
+		tenantKeys.mu.RUnlock()
+		return nil
+	}
+	tenantKeys.mu.RUnlock()
+
+	tenantKeys.mu.Lock()
+	defer tenantKeys.mu.Unlock()
+	if _, ok := tenantKeys.mldsa[slug]; ok {
+		return nil
+	}
+	if row, ok := database.ActiveTenantKeyAlg(slug, pqc.AlgMLDSA); ok {
+		sk, err := pqc.ParseMLDSAPrivate(row.PrivatePEM)
+		if err != nil {
+			return err
+		}
+		if tenantKeys.mldsa == nil {
+			tenantKeys.mldsa = map[string]*mldsa65.PrivateKey{}
+			tenantKeys.mldsaKid = map[string]string{}
+		}
+		tenantKeys.mldsa[slug] = sk
+		tenantKeys.mldsaKid[slug] = row.Kid
+		return nil
+	}
+	kid, pemText, _, sk, err := pqc.GenerateMLDSA()
+	if err != nil {
+		return err
+	}
+	if err := database.InsertTenantKey(slug, kid, pemText, pqc.AlgMLDSA); err != nil {
+		return err
+	}
+	if tenantKeys.mldsa == nil {
+		tenantKeys.mldsa = map[string]*mldsa65.PrivateKey{}
+		tenantKeys.mldsaKid = map[string]string{}
+	}
+	tenantKeys.mldsa[slug] = sk
+	tenantKeys.mldsaKid[slug] = kid
+	delete(tenantKeys.jwksEntries, slug)
+	delete(tenantKeys.jwksExpiry, slug)
+	return nil
+}
+
 func generateAndStoreTenantKey(slug string) (*rsa.PrivateKey, string, error) {
 	pk, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, "", fmt.Errorf("生成租户 %s RSA 密钥失败: %w", slug, err)
 	}
 	kid := computeKID(&pk.PublicKey)
-	if err := database.InsertTenantKey(slug, kid, encodePrivatePEM(pk)); err != nil {
+	if err := database.InsertTenantKey(slug, kid, encodePrivatePEM(pk), "RS256"); err != nil {
 		return nil, "", fmt.Errorf("持久化租户 %s 密钥失败: %w", slug, err)
 	}
 	return pk, kid, nil
@@ -145,10 +222,13 @@ func RotateRootKey() (string, error) {
 	return RotateTenantKey("")
 }
 
-// jwkEntry 是渲染 JWKS 文档时需要的最小信息。
+// jwkEntry 是渲染 JWKS 文档时需要的最小信息。RSA 与 ML-DSA 分开放，
+// 默认令牌仍只用 RSA。
 type jwkEntry struct {
-	kid string
-	pub *rsa.PublicKey
+	kid   string
+	alg   string
+	rsa   *rsa.PublicKey
+	mldsa *mldsa65.PublicKey
 }
 
 // tenantJWKSEntries 返回某租户当前应该在 JWKS 中公布的全部公钥：在用
@@ -168,12 +248,25 @@ func tenantJWKSEntries(slug string) ([]jwkEntry, error) {
 	}
 	out := make([]jwkEntry, 0, len(rows))
 	for _, row := range rows {
+		if row.Alg == pqc.AlgMLDSA || pqc.MLDSAPEM(row.PrivatePEM) {
+			sk, err := pqc.ParseMLDSAPrivate(row.PrivatePEM)
+			if err != nil {
+				log.Printf("[OIDC] 租户 %s ML-DSA kid=%s 解析失败，已跳过: %v", slug, row.Kid, err)
+				continue
+			}
+			pub, err := pqc.PublicFromPrivate(sk)
+			if err != nil {
+				continue
+			}
+			out = append(out, jwkEntry{kid: row.Kid, alg: pqc.AlgMLDSA, mldsa: pub})
+			continue
+		}
 		pk, err := decodePrivatePEM(row.PrivatePEM)
 		if err != nil {
 			log.Printf("[OIDC] 租户 %s 密钥 kid=%s 解析失败，已跳过: %v", slug, row.Kid, err)
 			continue
 		}
-		out = append(out, jwkEntry{kid: row.Kid, pub: &pk.PublicKey})
+		out = append(out, jwkEntry{kid: row.Kid, alg: "RS256", rsa: &pk.PublicKey})
 	}
 
 	tenantKeys.mu.Lock()
@@ -193,15 +286,19 @@ func tenantJWKSEntries(slug string) ([]jwkEntry, error) {
 // tenantPublicKeyByKid 在某租户当前公布的密钥集合（在用 + 宽限期内）里
 // 按 kid 查找公钥，供 /{slug}/userinfo 验签使用；跨租户或已彻底过期的
 // kid 一律查不到，天然拒绝跨租户令牌重放。
-func tenantPublicKeyByKid(slug, kid string) (*rsa.PublicKey, bool) {
+func tenantPublicKeyByKid(slug, kid string) (any, bool) {
 	entries, err := tenantJWKSEntries(slug)
 	if err != nil {
 		return nil, false
 	}
 	for _, e := range entries {
-		if e.kid == kid {
-			return e.pub, true
+		if e.kid != kid {
+			continue
 		}
+		if e.alg == pqc.AlgMLDSA {
+			return e.mldsa, true
+		}
+		return e.rsa, true
 	}
 	return nil, false
 }

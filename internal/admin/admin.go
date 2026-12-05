@@ -3,7 +3,9 @@ package admin
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,10 +23,13 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 	"oneauth/internal/audit"
+	"oneauth/internal/bot"
 	"oneauth/internal/database"
 	"oneauth/internal/oidc"
 	"oneauth/internal/onebot"
+	"oneauth/internal/qqbot"
 	"oneauth/internal/session"
+	"oneauth/internal/telegram"
 	"oneauth/internal/version"
 )
 
@@ -64,15 +69,24 @@ func (s *adminSessionStore) Close() {
 	}
 }
 
+func adminSessionKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "h:" + hex.EncodeToString(sum[:])
+}
+
 func (s *adminSessionStore) put(token string, claims *adminClaims) {
 	s.mu.Lock()
-	s.sessions[token] = claims
+	delete(s.sessions, token)
+	s.sessions[adminSessionKey(token)] = claims
 	s.mu.Unlock()
 }
 
 func (s *adminSessionStore) get(token string) (*adminClaims, bool) {
 	s.mu.RLock()
-	claim, ok := s.sessions[token]
+	claim, ok := s.sessions[adminSessionKey(token)]
+	if !ok {
+		claim, ok = s.sessions[token]
+	}
 	s.mu.RUnlock()
 	if ok && time.Now().Unix() > claim.Exp {
 		s.delete(token)
@@ -83,15 +97,17 @@ func (s *adminSessionStore) get(token string) (*adminClaims, bool) {
 
 func (s *adminSessionStore) delete(token string) {
 	s.mu.Lock()
+	delete(s.sessions, adminSessionKey(token))
 	delete(s.sessions, token)
 	s.mu.Unlock()
 }
 
 // deleteOthers 吊销除 keep 外的全部会话：修改密码后强制其它终端重新登录。
 func (s *adminSessionStore) deleteOthers(keep string) {
+	keepKey := adminSessionKey(keep)
 	s.mu.Lock()
 	for token := range s.sessions {
-		if token != keep {
+		if token != keepKey && token != keep {
 			delete(s.sessions, token)
 		}
 	}
@@ -654,7 +670,9 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 			"created_total":  sessStats.CreatedTotal,
 			"verified_total": sessStats.VerifiedTotal,
 		},
-		"onebot": onebot.Status(),
+		"onebot":   onebot.Status(),
+		"qq_bot":   qqbot.Status(),
+		"telegram": telegram.Status(),
 		"runtime": map[string]any{
 			"goroutines":    runtime.NumGoroutine(),
 			"heap_alloc_mb": math.Round(float64(ms.HeapAlloc)/(1<<20)*10) / 10,
@@ -768,11 +786,19 @@ func handlePreviewLogin(w http.ResponseWriter, r *http.Request) {
 	if ttl <= 0 {
 		ttl = 180
 	}
-	sess, err := session.DefaultManager.CreateSession("", "", "", "", database.GetSetting("target_group_id", ""), ttl)
+	bind := bot.CurrentBinding()
+	sess, err := session.DefaultManager.CreateSessionWithOptions(session.CreateSessionOptions{
+		GroupID:              database.GetSetting("target_group_id", ""),
+		OfficialGroup:        bind.OfficialGroup,
+		TelegramChat:         bind.TelegramChat,
+		TelegramAllowPrivate: bind.TelegramAllowPrivate,
+		TTLSeconds:           ttl,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "预览会话创建失败")
 		return
 	}
+	oidc.SetBrowserCookie(w, r, sess)
 	writeJSON(w, http.StatusOK, map[string]string{"session_id": sess.SessionID})
 }
 
@@ -931,6 +957,96 @@ var systemSettingsSpecs = map[string]settingSpec{
 			return nil
 		},
 	},
+	"public_base_url": {
+		Label:    "对外 Issuer 根地址",
+		Validate: validateURLOrEmpty,
+	},
+	"qq_bot_enabled": {Label: "官方 QQ 机器人开关", Validate: boolSetting},
+	"qq_bot_sandbox": {Label: "官方 QQ 沙箱", Validate: boolSetting},
+	"qq_bot_app_id":  {Label: "官方 QQ AppID", Validate: func(label, val string) error { return checkLength(label, val, 32) }},
+	"qq_bot_secret":  {Label: "官方 QQ Secret", Validate: secretOrEmpty(16, 128)},
+	"qq_bot_group_openid": {Label: "官方 QQ 群 openid", Validate: func(label, val string) error {
+		if val == "" {
+			return nil
+		}
+		if len(val) < 4 || len(val) > 128 || strings.ContainsAny(val, " \t\r\n/\\") {
+			return errors.New(label + " 格式不正确")
+		}
+		return nil
+	}},
+	"qq_bot_mode": {Label: "官方 QQ 接入方式", Validate: func(label, val string) error {
+		switch val {
+		case "", "webhook", "websocket", "both":
+			return nil
+		default:
+			return errors.New(label + " 只能是 webhook、websocket 或 both")
+		}
+	}},
+	"telegram_enabled":       {Label: "Telegram 开关", Validate: boolSetting},
+	"telegram_allow_private": {Label: "Telegram 允许私聊", Validate: boolSetting},
+	"telegram_bot_token":     {Label: "Telegram Bot Token", Validate: secretOrEmpty(20, 128)},
+	"telegram_chat_id": {Label: "Telegram 群 ID", Validate: func(label, val string) error {
+		if val == "" {
+			return nil
+		}
+		i := 0
+		if val[0] == '-' {
+			i = 1
+		}
+		if i >= len(val) || len(val) > 32 {
+			return errors.New(label + " 必须是数字")
+		}
+		for ; i < len(val); i++ {
+			if val[i] < '0' || val[i] > '9' {
+				return errors.New(label + " 必须是数字")
+			}
+		}
+		return nil
+	}},
+	"telegram_mode": {Label: "Telegram 接入方式", Validate: func(label, val string) error {
+		switch val {
+		case "", "polling", "webhook":
+			return nil
+		default:
+			return errors.New(label + " 只能是 polling 或 webhook")
+		}
+	}},
+	"telegram_webhook_secret": {Label: "Telegram Webhook 密钥", Validate: secretOrEmpty(16, 128)},
+	"telegram_bot_username": {Label: "Telegram 机器人用户名", Validate: func(label, val string) error {
+		val = strings.TrimPrefix(strings.TrimSpace(val), "@")
+		if val == "" {
+			return nil
+		}
+		if len(val) < 4 || len(val) > 32 {
+			return errors.New(label + " 长度应为 4~32")
+		}
+		for _, c := range val {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+				return errors.New(label + " 只能包含字母、数字和下划线")
+			}
+		}
+		return nil
+	}},
+}
+
+func boolSetting(label, val string) error {
+	if val != "true" && val != "false" && val != "" {
+		return errors.New(label + " 只能为 true 或 false")
+	}
+	return nil
+}
+
+func secretOrEmpty(min, max int) func(string, string) error {
+	return func(label, val string) error {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return nil
+		}
+		if len(val) < min || len(val) > max {
+			return fmt.Errorf("%s 长度应为 %d~%d 个字符", label, min, max)
+		}
+		return nil
+	}
 }
 
 var allowedSettings = func() map[string]bool {
@@ -959,19 +1075,33 @@ func validateSetting(key, val string) error {
 
 func handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	settings := map[string]string{
-		"site_name":              database.GetSetting("site_name", ""),
-		"prompt_text":            database.GetSetting("prompt_text", "请发送验证码至群"),
-		"background_url":         database.GetSetting("background_url", ""),
-		"custom_css":             database.GetSetting("custom_css", ""),
-		"target_group_id":        database.GetSetting("target_group_id", ""),
-		"onebot_token":           database.GetSetting("onebot_token", ""),
-		"onebot_ws_ip_allowlist": database.GetSetting("onebot_ws_ip_allowlist", ""),
-		"onebot_verify_member":   database.GetSetting("onebot_verify_member", "false"),
-		"code_ttl":               database.GetSetting("code_ttl", ""),
-		"site_logo":              database.GetSetting("site_logo", ""),
-		"demo_enabled":           database.GetSetting("demo_enabled", "true"),
-		"update_check_url":       database.GetSetting("update_check_url", "https://api.github.com/repos/amnssb/OneAuth/releases/latest"),
-		"update_proxy":           database.GetSetting("update_proxy", ""),
+		"site_name":               database.GetSetting("site_name", ""),
+		"prompt_text":             database.GetSetting("prompt_text", "请发送验证码至群"),
+		"background_url":          database.GetSetting("background_url", ""),
+		"custom_css":              database.GetSetting("custom_css", ""),
+		"target_group_id":         database.GetSetting("target_group_id", ""),
+		"onebot_token":            database.GetSetting("onebot_token", ""),
+		"onebot_ws_ip_allowlist":  database.GetSetting("onebot_ws_ip_allowlist", ""),
+		"onebot_verify_member":    database.GetSetting("onebot_verify_member", "false"),
+		"code_ttl":                database.GetSetting("code_ttl", ""),
+		"site_logo":               database.GetSetting("site_logo", ""),
+		"demo_enabled":            database.GetSetting("demo_enabled", "true"),
+		"update_check_url":        database.GetSetting("update_check_url", "https://api.github.com/repos/amnssb/OneAuth/releases/latest"),
+		"update_proxy":            database.GetSetting("update_proxy", ""),
+		"public_base_url":         database.GetSetting("public_base_url", ""),
+		"qq_bot_enabled":          database.GetSetting("qq_bot_enabled", "false"),
+		"qq_bot_sandbox":          database.GetSetting("qq_bot_sandbox", "false"),
+		"qq_bot_app_id":           database.GetSetting("qq_bot_app_id", ""),
+		"qq_bot_secret":           database.GetSetting("qq_bot_secret", ""),
+		"qq_bot_group_openid":     database.GetSetting("qq_bot_group_openid", ""),
+		"qq_bot_mode":             database.GetSetting("qq_bot_mode", "webhook"),
+		"telegram_enabled":        database.GetSetting("telegram_enabled", "false"),
+		"telegram_allow_private":  database.GetSetting("telegram_allow_private", "true"),
+		"telegram_bot_token":      database.GetSetting("telegram_bot_token", ""),
+		"telegram_chat_id":        database.GetSetting("telegram_chat_id", ""),
+		"telegram_mode":           database.GetSetting("telegram_mode", "polling"),
+		"telegram_webhook_secret": database.GetSetting("telegram_webhook_secret", ""),
+		"telegram_bot_username":   database.GetSetting("telegram_bot_username", ""),
 	}
 	writeJSON(w, http.StatusOK, settings)
 }
@@ -1076,6 +1206,7 @@ type ClientInfo struct {
 	PromptText     string `json:"prompt_text"`
 	CustomCSS      string `json:"custom_css"`
 	TargetGroupID  string `json:"target_group_id"`
+	SigningAlg     string `json:"token_signing_alg"`
 	IssuerSlug     string `json:"issuer_slug"`
 	Kid            string `json:"kid"`
 }
@@ -1089,6 +1220,7 @@ type clientRequest struct {
 	PromptText     string `json:"prompt_text"`
 	CustomCSS      string `json:"custom_css"`
 	TargetGroupID  string `json:"target_group_id"`
+	SigningAlg     string `json:"token_signing_alg"`
 	// IssuerSlug 仅在创建时使用（创建后不可变），编辑请求会忽略此字段。
 	IssuerSlug string `json:"issuer_slug"`
 }
@@ -1141,6 +1273,13 @@ func validateClientRequest(req *clientRequest) error {
 			return errors.New("QQ 群号必须是纯数字")
 		}
 	}
+	req.SigningAlg = strings.TrimSpace(req.SigningAlg)
+	if req.SigningAlg == "" {
+		req.SigningAlg = "RS256"
+	}
+	if req.SigningAlg != "RS256" && req.SigningAlg != "ML-DSA-65" {
+		return errors.New("签名算法只能是 RS256 或 ML-DSA-65")
+	}
 	return nil
 }
 
@@ -1148,8 +1287,8 @@ const clientColumns = `c.client_id, c.client_name, c.redirect_uris,
 	COALESCE(c.post_logout_redirect_uris, ''), c.created_at,
 	COALESCE(c.display_name, ''), COALESCE(c.background_url, ''),
 	COALESCE(c.prompt_text, ''), COALESCE(c.custom_css, ''),
-	COALESCE(c.target_group_id, ''), COALESCE(c.issuer_slug, ''),
-	COALESCE((SELECT kid FROM tenant_keys WHERE slug = c.issuer_slug AND retired_at IS NULL ORDER BY created_at DESC LIMIT 1), '')`
+	COALESCE(c.target_group_id, ''), COALESCE(c.token_signing_alg, 'RS256'), COALESCE(c.issuer_slug, ''),
+	COALESCE((SELECT kid FROM tenant_keys WHERE slug = c.issuer_slug AND retired_at IS NULL AND COALESCE(alg, 'RS256') = 'RS256' ORDER BY created_at DESC LIMIT 1), '')`
 
 func handleListClients(w http.ResponseWriter, r *http.Request) {
 	rows, err := database.DB.Query("SELECT " + clientColumns + " FROM oidc_clients c ORDER BY c.created_at")
@@ -1164,7 +1303,7 @@ func handleListClients(w http.ResponseWriter, r *http.Request) {
 		var c ClientInfo
 		if err := rows.Scan(&c.ClientID, &c.ClientName, &c.RedirectURIs, &c.PostLogoutURIs, &c.CreatedAt,
 			&c.DisplayName, &c.BackgroundURL, &c.PromptText, &c.CustomCSS,
-			&c.TargetGroupID, &c.IssuerSlug, &c.Kid); err != nil {
+			&c.TargetGroupID, &c.SigningAlg, &c.IssuerSlug, &c.Kid); err != nil {
 			continue
 		}
 		clients = append(clients, c)
@@ -1264,10 +1403,10 @@ func handleCreateClient(w http.ResponseWriter, r *http.Request) {
 	_, err = database.WriteDB.Exec(`
 		INSERT INTO oidc_clients (client_id, client_secret_hash, client_name, redirect_uris,
 			post_logout_redirect_uris, display_name, background_url, prompt_text, custom_css,
-			target_group_id, issuer_slug)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			target_group_id, token_signing_alg, issuer_slug)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		clientID, secretHash, req.ClientName, req.RedirectURIs, req.PostLogoutURIs,
-		req.DisplayName, req.BackgroundURL, req.PromptText, req.CustomCSS, req.TargetGroupID, slug)
+		req.DisplayName, req.BackgroundURL, req.PromptText, req.CustomCSS, req.TargetGroupID, req.SigningAlg, slug)
 	if err != nil {
 		log.Printf("[管理后台] 创建客户端失败: %v", err)
 		writeError(w, http.StatusInternalServerError, "Internal error")
@@ -1306,10 +1445,10 @@ func handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		UPDATE oidc_clients SET client_name = ?, redirect_uris = ?,
 			post_logout_redirect_uris = ?,
 			display_name = ?, background_url = ?, prompt_text = ?, custom_css = ?,
-			target_group_id = ?
+			target_group_id = ?, token_signing_alg = ?
 		WHERE client_id = ?`,
 		req.ClientName, req.RedirectURIs, req.PostLogoutURIs,
-		req.DisplayName, req.BackgroundURL, req.PromptText, req.CustomCSS, req.TargetGroupID, id)
+		req.DisplayName, req.BackgroundURL, req.PromptText, req.CustomCSS, req.TargetGroupID, req.SigningAlg, id)
 	if err != nil {
 		log.Printf("[管理后台] 更新客户端 %s 失败: %v", id, err)
 		writeError(w, http.StatusInternalServerError, "Internal error")

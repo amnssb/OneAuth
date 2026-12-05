@@ -1,7 +1,6 @@
 package oidc
 
 import (
-	"crypto/rsa"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,11 +14,7 @@ func initKeyTestDB(t *testing.T) {
 		t.Fatalf("init db: %v", err)
 	}
 	t.Cleanup(func() { database.DB.Close(); database.WriteDB.Close() })
-	// 每个用例独立进程内缓存，避免不同 DB 之间串味。
-	tenantKeys.mu.Lock()
-	tenantKeys.private = map[string]*rsa.PrivateKey{}
-	tenantKeys.kid = map[string]string{}
-	tenantKeys.mu.Unlock()
+	ResetTenantKeyCache()
 }
 
 // TenantSigningKey 首次生成并落库，二次调用命中缓存返回同一把密钥。

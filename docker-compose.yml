@@ -19,6 +19,22 @@ services:
       - PORT=9000
       - DB_PATH=/data/oneauth.db
       - KEY_PATH=/data/oneauth_rsa.pem
+      # 静态机密的封装密钥。留空时会在数据卷里生成 oneauth_kek；
+      # 生产环境建议单独注入，不要和数据库备份放在一起。
+      - ONEAUTH_KEK=${ONEAUTH_KEK:-}
+      - ONEAUTH_KEK_PATH=${ONEAUTH_KEK_PATH:-/data/oneauth_kek}
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - QQ_BOT_ENABLED=${QQ_BOT_ENABLED:-}
+      - QQ_BOT_APP_ID=${QQ_BOT_APP_ID:-}
+      - QQ_BOT_SECRET=${QQ_BOT_SECRET:-}
+      - QQ_BOT_GROUP_OPENID=${QQ_BOT_GROUP_OPENID:-}
+      - QQ_BOT_MODE=${QQ_BOT_MODE:-}
+      - TELEGRAM_ENABLED=${TELEGRAM_ENABLED:-}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - TELEGRAM_MODE=${TELEGRAM_MODE:-}
+      - TELEGRAM_WEBHOOK_SECRET=${TELEGRAM_WEBHOOK_SECRET:-}
+      - TELEGRAM_BOT_USERNAME=${TELEGRAM_BOT_USERNAME:-}
     extra_hosts:
       - "api.github.com:140.82.112.5"
       - "github.com:140.82.112.4"

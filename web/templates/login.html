@@ -460,7 +460,12 @@
 
         <div class="tips-section">
             <span class="tips-icon">💡</span>
-            <div>请使用绑定的 {{.PlatformLabel}} 账号在目标群内直接发送上方 6 位验证码，系统将自动核验并在 1 秒内完成跳转登录。</div>
+            <div>
+                只在你本人发起这次登录时发送验证码。系统核销后会在 1 秒内跳转。
+                {{range .Channels}}
+                <div style="margin-top:8px;"><strong>{{.Title}}</strong>：{{.Detail}}</div>
+                {{end}}
+            </div>
         </div>
     </div>
 

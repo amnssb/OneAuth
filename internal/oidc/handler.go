@@ -23,8 +23,10 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"oneauth/internal/audit"
+	"oneauth/internal/bot"
 	"oneauth/internal/database"
 	"oneauth/internal/identity"
+	"oneauth/internal/pqc"
 	"oneauth/internal/session"
 )
 
@@ -126,6 +128,7 @@ var reservedFirstSegments = map[string]bool{
 	"revoke":      true,
 	"introspect":  true,
 	"logout":      true,
+	"webhook":     true,
 }
 
 // RegisterRoutes 在主 mux 上注册统一根 Issuer 端点以及 RFC 8414 插入式端点。
@@ -245,9 +248,9 @@ func buildDiscoveryConfig(r *http.Request, slug string) map[string]interface{} {
 		"response_modes_supported":              []string{"query"},
 		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
 		"subject_types_supported":               []string{"public"},
-		"id_token_signing_alg_values_supported": []string{"RS256"},
+		"id_token_signing_alg_values_supported": []string{"RS256", pqc.AlgMLDSA},
 		"scopes_supported":                      []string{"openid", "profile", "email", "offline_access"},
-		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post", "none"},
+		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
 		"code_challenge_methods_supported":      []string{"S256"},
 		"claims_supported": []string{
 			"sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "at_hash",
@@ -311,15 +314,36 @@ func handleJWKSCore(w http.ResponseWriter, r *http.Request, slug string) {
 		}
 	}
 
+	_ = ensureMLDSA(slug)
+	if fresh, err := tenantJWKSEntries(slug); err == nil && len(fresh) > 0 {
+		entries = fresh
+	}
 	keys := make([]map[string]interface{}, 0, len(entries))
 	for _, e := range entries {
+		if e.alg == pqc.AlgMLDSA && e.mldsa != nil {
+			pub, err := e.mldsa.MarshalBinary()
+			if err != nil {
+				continue
+			}
+			keys = append(keys, map[string]interface{}{
+				"kty": "AKP",
+				"use": "sig",
+				"alg": pqc.AlgMLDSA,
+				"kid": e.kid,
+				"pub": base64.RawURLEncoding.EncodeToString(pub),
+			})
+			continue
+		}
+		if e.rsa == nil {
+			continue
+		}
 		keys = append(keys, map[string]interface{}{
 			"kty": "RSA",
 			"use": "sig",
 			"alg": "RS256",
 			"kid": e.kid,
-			"n":   base64.RawURLEncoding.EncodeToString(e.pub.N.Bytes()),
-			"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(e.pub.E)).Bytes()),
+			"n":   base64.RawURLEncoding.EncodeToString(e.rsa.N.Bytes()),
+			"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(e.rsa.E)).Bytes()),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"keys": keys})
@@ -403,8 +427,12 @@ func handleAuthorizeCore(w http.ResponseWriter, r *http.Request, slug, tenantCli
 		redirectAuthorizeError(w, r, redirectURI, state, "invalid_scope", "scope 必须包含 openid")
 		return
 	}
-	if codeChallenge != "" && codeChallengeMethod != "" && codeChallengeMethod != "S256" {
+	if codeChallenge != "" && codeChallengeMethod != "S256" {
 		redirectAuthorizeError(w, r, redirectURI, state, "invalid_request", "code_challenge_method 仅支持 S256")
+		return
+	}
+	if !allowAuthorize(trustedClientIP(r)) {
+		http.Error(w, "slow_down", http.StatusTooManyRequests)
 		return
 	}
 	if prompt == "none" {
@@ -423,6 +451,7 @@ func handleAuthorizeCore(w http.ResponseWriter, r *http.Request, slug, tenantCli
 	if groupID == "" {
 		groupID = database.GetSetting("target_group_id", "")
 	}
+	channels := bot.CurrentBinding()
 
 	scopes := strings.Fields(scope)
 
@@ -430,27 +459,31 @@ func handleAuthorizeCore(w http.ResponseWriter, r *http.Request, slug, tenantCli
 	devInfo := audit.ExtractDeviceInfo(r)
 
 	sess, err := session.DefaultManager.CreateSessionWithOptions(session.CreateSessionOptions{
-		ClientID:            clientID,
-		RedirectURI:         redirectURI,
-		State:               state,
-		Nonce:               nonce,
-		Scopes:              scopes,
-		CodeChallenge:       codeChallenge,
-		CodeChallengeMethod: codeChallengeMethod,
-		GroupID:             groupID,
-		IssuerSlug:          slug,
-		TTLSeconds:          ttl,
-		ClientIP:            clientIP,
-		UserAgent:           devInfo.UserAgent,
-		DeviceOS:            devInfo.OS,
-		DeviceBrowser:       devInfo.Browser,
-		DeviceType:          devInfo.DeviceType,
+		ClientID:             clientID,
+		RedirectURI:          redirectURI,
+		State:                state,
+		Nonce:                nonce,
+		Scopes:               scopes,
+		CodeChallenge:        codeChallenge,
+		CodeChallengeMethod:  codeChallengeMethod,
+		GroupID:              groupID,
+		OfficialGroup:        channels.OfficialGroup,
+		TelegramChat:         channels.TelegramChat,
+		TelegramAllowPrivate: channels.TelegramAllowPrivate,
+		IssuerSlug:           slug,
+		TTLSeconds:           ttl,
+		ClientIP:             clientIP,
+		UserAgent:            devInfo.UserAgent,
+		DeviceOS:             devInfo.OS,
+		DeviceBrowser:        devInfo.Browser,
+		DeviceType:           devInfo.DeviceType,
 	})
 	if err != nil {
 		http.Error(w, "server_error: 会话创建失败", http.StatusInternalServerError)
 		return
 	}
 
+	SetBrowserCookie(w, r, sess)
 	http.Redirect(w, r, "/login?session_id="+sess.SessionID, http.StatusFound)
 }
 
@@ -476,6 +509,10 @@ func handleAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleTokenCore(w http.ResponseWriter, r *http.Request, slug, tenantClientID string) {
+	if !allowToken(trustedClientIP(r)) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "slow_down"})
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
@@ -514,119 +551,41 @@ func handleTokenCore(w http.ResponseWriter, r *http.Request, slug, tenantClientI
 func handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, slug, tenantClientID, clientID, clientSecret string) {
 	code := r.FormValue("code")
 	codeVerifier := r.FormValue("code_verifier")
+	redirectURI := r.FormValue("redirect_uri")
 
-	if code == "" {
+	if code == "" || clientID == "" || redirectURI == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}
-
-	sess, exchanged := session.DefaultManager.ExchangeCode(code)
-	if !exchanged {
+	// 机密客户端始终要鉴权。PKCE 不能代替 client_secret：本服务创建的
+	// 客户端都有密钥，授权码加 verifier 泄漏时仍不能单独换票。
+	if !validateClientSecret(clientID, clientSecret) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+		return
+	}
+	if tenantClientID != "" && clientID != tenantClientID {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 		return
 	}
 
-	if sess.ClientID != clientID {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client"})
-		return
-	}
-	if tenantClientID != "" && sess.ClientID != tenantClientID {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
-		return
-	}
-	if slug != "" && sess.IssuerSlug != "" && sess.IssuerSlug != slug {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
-		return
-	}
-
-	// PKCE 校验
-	if sess.CodeChallenge != "" {
-		if codeVerifier == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{
-				"error":             "invalid_grant",
-				"error_description": "code_verifier required for PKCE",
-			})
-			return
-		}
-		h := sha256.Sum256([]byte(codeVerifier))
-		computedChallenge := base64.RawURLEncoding.EncodeToString(h[:])
-		if computedChallenge != sess.CodeChallenge {
-			writeJSON(w, http.StatusBadRequest, map[string]string{
-				"error":             "invalid_grant",
-				"error_description": "PKCE verification failed",
-			})
-			return
-		}
-	} else {
-		// 无 PKCE 时验证 client_secret
-		if !validateClientSecret(clientID, clientSecret) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
-			return
-		}
-	}
-
-	signKey, signKid, err := TenantSigningKey(slug)
-	if err != nil {
-		log.Printf("[OIDC] 加载签名密钥失败 (slug=%q): %v", slug, err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+	sess, grantErr := session.DefaultManager.ConsumeAuthorizationCode(code, session.CodeUse{
+		ClientID:     clientID,
+		RedirectURI:  redirectURI,
+		IssuerSlug:   slug,
+		CodeVerifier: codeVerifier,
+	})
+	if grantErr != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": grantErr})
 		return
 	}
 
-	issuer := buildIssuer(r, slug)
-	now := time.Now()
-
-	profile := identity.ProfileFor(identity.Identity{Provider: sess.Provider, UserID: sess.UserID})
-
-	// 1. 签发独立的 Access Token（RS256 JWT）
 	scopeStr := strings.Join(sess.Scopes, " ")
 	if scopeStr == "" {
 		scopeStr = "openid profile email"
 	}
-	accessClaims := jwtLib.MapClaims{
-		"iss":               issuer,
-		"sub":               sess.UserID,
-		"aud":               clientID,
-		"client_id":         clientID,
-		"exp":               now.Add(time.Hour).Unix(),
-		"iat":               now.Unix(),
-		"token_use":         "access_token",
-		"scope":             scopeStr,
-		"identity_provider": sess.Provider,
-	}
-	accessTokenObj := jwtLib.NewWithClaims(jwtLib.SigningMethodRS256, accessClaims)
-	accessTokenObj.Header["kid"] = signKid
-	accessTokenStr, err := accessTokenObj.SignedString(signKey)
+	accessTokenStr, idTokenStr, err := issueTokenPair(r, slug, clientID, sess.Provider, sess.UserID, sess.DisplayName, sess.Username, scopeStr, sess.Nonce, sess.AuthTime)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
-		return
-	}
-
-	// 2. 签发 ID Token（包含 at_hash、nonce 与 auth_time）
-	authTime := sess.AuthTime
-	if authTime <= 0 {
-		authTime = now.Unix()
-	}
-	idClaims := jwtLib.MapClaims{
-		"iss":               issuer,
-		"sub":               sess.UserID,
-		"aud":               clientID,
-		"exp":               now.Add(time.Hour).Unix(),
-		"iat":               now.Unix(),
-		"auth_time":         authTime,
-		"identity_provider": sess.Provider,
-		"at_hash":           computeAtHash(accessTokenStr),
-	}
-	if sess.Nonce != "" {
-		idClaims["nonce"] = sess.Nonce
-	}
-	for k, v := range profile.Claims() {
-		idClaims[k] = v
-	}
-
-	idTokenObj := jwtLib.NewWithClaims(jwtLib.SigningMethodRS256, idClaims)
-	idTokenObj.Header["kid"] = signKid
-	idTokenStr, err := idTokenObj.SignedString(signKey)
-	if err != nil {
+		log.Printf("[OIDC] 签发令牌失败 (slug=%q): %v", slug, err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
@@ -638,18 +597,15 @@ func handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Request, slug, 
 		"id_token":     idTokenStr,
 		"scope":        scopeStr,
 	}
-
-	// 3. 当请求 offline_access 时签发 Refresh Token
 	if hasScope(sess.Scopes, "offline_access") {
 		rt, err := generateRandomHex(32)
 		if err == nil {
-			expiresAt := now.Add(30 * 24 * time.Hour)
-			if err := database.StoreRefreshToken(rt, clientID, sess.UserID, sess.Provider, scopeStr, slug, expiresAt); err == nil {
+			expiresAt := time.Now().Add(30 * 24 * time.Hour)
+			if err := database.StoreRefreshToken(rt, clientID, sess.UserID, sess.Provider, scopeStr, slug, sess.DisplayName, sess.Username, expiresAt); err == nil {
 				resp["refresh_token"] = rt
 			}
 		}
 	}
-
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -675,7 +631,7 @@ func handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request, slug, tenan
 		return
 	}
 
-	if row.ClientID != clientID {
+	if row.ClientID != clientID || row.IssuerSlug != slug {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error":             "invalid_grant",
 			"error_description": "client_id mismatch",
@@ -683,81 +639,87 @@ func handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request, slug, tenan
 		return
 	}
 
-	if slug != "" && row.IssuerSlug != "" && row.IssuerSlug != slug {
+	newRefreshToken, err := generateRandomHex(32)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
+		return
+	}
+	now := time.Now()
+	newExpiresAt := now.Add(30 * 24 * time.Hour)
+	if err := database.RotateRefreshToken(refreshToken, newRefreshToken, clientID, row.UserID, row.Provider, row.Scopes, row.IssuerSlug, row.DisplayName, row.Username, newExpiresAt); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error":             "invalid_grant",
-			"error_description": "issuer mismatch",
+			"error_description": "refresh token is invalid or expired",
 		})
 		return
 	}
 
-	// 轮换 Refresh Token（旧令牌吊销，签发新令牌）
-	_ = database.RevokeRefreshToken(refreshToken)
-	newRefreshToken, _ := generateRandomHex(32)
-	now := time.Now()
-	newExpiresAt := now.Add(30 * 24 * time.Hour)
-	_ = database.StoreRefreshToken(newRefreshToken, clientID, row.UserID, row.Provider, row.Scopes, row.IssuerSlug, newExpiresAt)
-
-	signKey, signKid, err := TenantSigningKey(slug)
+	accessTokenStr, idTokenStr, err := issueTokenPair(r, slug, clientID, row.Provider, row.UserID, row.DisplayName, row.Username, row.Scopes, "", now.Unix())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
 
-	issuer := buildIssuer(r, slug)
-
-	// 新 Access Token
-	accessClaims := jwtLib.MapClaims{
-		"iss":               issuer,
-		"sub":               row.UserID,
-		"aud":               clientID,
-		"client_id":         clientID,
-		"exp":               now.Add(time.Hour).Unix(),
-		"iat":               now.Unix(),
-		"token_use":         "access_token",
-		"scope":             row.Scopes,
-		"identity_provider": row.Provider,
-	}
-	accessTokenObj := jwtLib.NewWithClaims(jwtLib.SigningMethodRS256, accessClaims)
-	accessTokenObj.Header["kid"] = signKid
-	accessTokenStr, err := accessTokenObj.SignedString(signKey)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
-		return
-	}
-
-	// 新 ID Token
-	profile := identity.ProfileFor(identity.Identity{Provider: row.Provider, UserID: row.UserID})
-	idClaims := jwtLib.MapClaims{
-		"iss":               issuer,
-		"sub":               row.UserID,
-		"aud":               clientID,
-		"exp":               now.Add(time.Hour).Unix(),
-		"iat":               now.Unix(),
-		"auth_time":         now.Unix(),
-		"identity_provider": row.Provider,
-		"at_hash":           computeAtHash(accessTokenStr),
-	}
-	for k, v := range profile.Claims() {
-		idClaims[k] = v
-	}
-	idTokenObj := jwtLib.NewWithClaims(jwtLib.SigningMethodRS256, idClaims)
-	idTokenObj.Header["kid"] = signKid
-	idTokenStr, err := idTokenObj.SignedString(signKey)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
-		return
-	}
-
-	resp := map[string]interface{}{
+	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"access_token":  accessTokenStr,
 		"token_type":    "Bearer",
 		"expires_in":    3600,
 		"id_token":      idTokenStr,
 		"refresh_token": newRefreshToken,
 		"scope":         row.Scopes,
+	})
+}
+
+func issueTokenPair(r *http.Request, slug, clientID, provider, userID, displayName, username, scopeStr, nonce string, authTime int64) (string, string, error) {
+	issuer := buildIssuer(r, slug)
+	now := time.Now()
+	if authTime <= 0 {
+		authTime = now.Unix()
 	}
-	writeJSON(w, http.StatusOK, resp)
+	subject := identity.Subject(identity.Identity{Provider: provider, UserID: userID})
+	profile := identity.ProfileFor(identity.Identity{
+		Provider: provider, UserID: userID, DisplayName: displayName, Username: username,
+	})
+	alg := clientSigningAlg(clientID)
+	accessClaims := jwtLib.MapClaims{
+		"iss":               issuer,
+		"sub":               subject,
+		"aud":               clientID,
+		"client_id":         clientID,
+		"exp":               now.Add(time.Hour).Unix(),
+		"iat":               now.Unix(),
+		"token_use":         "access_token",
+		"scope":             scopeStr,
+		"identity_provider": provider,
+	}
+	for k, v := range profile.Claims() {
+		accessClaims[k] = v
+	}
+	accessToken, err := signJWT(slug, alg, accessClaims)
+	if err != nil {
+		return "", "", err
+	}
+	idClaims := jwtLib.MapClaims{
+		"iss":               issuer,
+		"sub":               subject,
+		"aud":               clientID,
+		"exp":               now.Add(time.Hour).Unix(),
+		"iat":               now.Unix(),
+		"auth_time":         authTime,
+		"identity_provider": provider,
+		"at_hash":           computeAtHash(accessToken),
+	}
+	if nonce != "" {
+		idClaims["nonce"] = nonce
+	}
+	for k, v := range profile.Claims() {
+		idClaims[k] = v
+	}
+	idToken, err := signJWT(slug, alg, idClaims)
+	if err != nil {
+		return "", "", err
+	}
+	return accessToken, idToken, nil
 }
 
 func handleRootToken(w http.ResponseWriter, r *http.Request) {
@@ -797,21 +759,7 @@ func handleUserinfoCore(w http.ResponseWriter, r *http.Request, slug string) {
 		return
 	}
 
-	token, err := jwtLib.Parse(tokenStr, func(t *jwtLib.Token) (interface{}, error) {
-		if _, ok := t.Method.(*jwtLib.SigningMethodRSA); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
-		}
-		kidVal, _ := t.Header["kid"].(string)
-		if kidVal == "" {
-			return nil, fmt.Errorf("missing kid")
-		}
-		pub, found := tenantPublicKeyByKid(slug, kidVal)
-		if !found {
-			return nil, fmt.Errorf("unknown kid for issuer")
-		}
-		return pub, nil
-	})
-
+	token, err := parseAccessToken(tokenStr, slug)
 	if err != nil || !token.Valid {
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 		http.Error(w, "Invalid Token", http.StatusUnauthorized)
@@ -821,6 +769,11 @@ func handleUserinfoCore(w http.ResponseWriter, r *http.Request, slug string) {
 	claims, ok := token.Claims.(jwtLib.MapClaims)
 	if !ok {
 		http.Error(w, "Invalid Claims", http.StatusUnauthorized)
+		return
+	}
+	if use, _ := claims["token_use"].(string); use != "access_token" {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		http.Error(w, "Invalid Token", http.StatusUnauthorized)
 		return
 	}
 
@@ -833,10 +786,52 @@ func handleUserinfoCore(w http.ResponseWriter, r *http.Request, slug string) {
 
 	sub, _ := claims["sub"].(string)
 	provider, _ := claims["identity_provider"].(string)
-	userInfo := identity.ProfileFor(identity.Identity{Provider: provider, UserID: sub}).Claims()
-	userInfo["sub"] = sub
-	userInfo["identity_provider"] = provider
+	userInfo := map[string]any{
+		"sub":               sub,
+		"identity_provider": provider,
+	}
+	for _, key := range []string{"name", "preferred_username", "email", "email_verified", "picture"} {
+		if v, ok := claims[key]; ok {
+			userInfo[key] = v
+		}
+	}
+	if _, ok := userInfo["name"]; !ok {
+		id := identity.Identity{Provider: provider, UserID: identity.UserIDFromSubject(provider, sub)}
+		for k, v := range identity.ProfileFor(id).Claims() {
+			userInfo[k] = v
+		}
+	}
 	writeJSON(w, http.StatusOK, userInfo)
+}
+
+func parseAccessToken(tokenStr, slug string) (*jwtLib.Token, error) {
+	return jwtLib.Parse(tokenStr, func(t *jwtLib.Token) (interface{}, error) {
+		return keyForToken(slug, t)
+	}, jwtLib.WithValidMethods([]string{"RS256", pqc.AlgMLDSA}))
+}
+
+func keyForToken(slug string, t *jwtLib.Token) (interface{}, error) {
+	kidVal, _ := t.Header["kid"].(string)
+	if kidVal == "" {
+		return nil, fmt.Errorf("missing kid")
+	}
+	pub, found := tenantPublicKeyByKid(slug, kidVal)
+	if !found || pub == nil {
+		return nil, fmt.Errorf("unknown kid for issuer")
+	}
+	switch t.Method.Alg() {
+	case "RS256":
+		if _, ok := pub.(*rsa.PublicKey); !ok {
+			return nil, fmt.Errorf("kid is not an RSA key")
+		}
+	case pqc.AlgMLDSA:
+		if _, ok := t.Method.(mlDSAMethod); !ok {
+			return nil, fmt.Errorf("unexpected mldsa method")
+		}
+	default:
+		return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
+	}
+	return pub, nil
 }
 
 func handleRootUserinfo(w http.ResponseWriter, r *http.Request) {
@@ -876,16 +871,16 @@ func handleRevokeCore(w http.ResponseWriter, r *http.Request, slug string) {
 		}
 	}
 
-	if clientID != "" && clientSecret != "" {
-		if !validateClientSecret(clientID, clientSecret) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
-			return
-		}
+	if clientID == "" || !validateClientSecret(clientID, clientSecret) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+		return
 	}
 
 	token := r.FormValue("token")
 	if token != "" {
-		_ = database.RevokeRefreshToken(token)
+		if row, err := database.GetRefreshToken(token); err == nil && row.ClientID == clientID && row.IssuerSlug == slug {
+			_ = database.RevokeRefreshToken(token)
+		}
 	}
 
 	w.WriteHeader(http.StatusOK)
@@ -930,14 +925,15 @@ func handleIntrospectCore(w http.ResponseWriter, r *http.Request, slug string) {
 		return
 	}
 
-	// 1. 尝试作为 Refresh Token 校验
+	// 只回本客户端、本 issuer 的令牌。其它客户端的刷新令牌和 JWT 一律视为未激活，
+	// 避免内省接口变成跨应用的身份查询。
 	if rt, err := database.GetRefreshToken(tokenStr); err == nil {
-		if !rt.Revoked && time.Now().Before(rt.ExpiresAt) {
+		if !rt.Revoked && time.Now().Before(rt.ExpiresAt) && rt.ClientID == clientID && rt.IssuerSlug == slug {
 			writeJSON(w, http.StatusOK, map[string]interface{}{
 				"active":     true,
 				"scope":      rt.Scopes,
 				"client_id":  rt.ClientID,
-				"sub":        rt.UserID,
+				"sub":        identity.Subject(identity.Identity{Provider: rt.Provider, UserID: rt.UserID}),
 				"exp":        rt.ExpiresAt.Unix(),
 				"token_type": "refresh_token",
 				"iss":        buildIssuer(r, rt.IssuerSlug),
@@ -946,32 +942,30 @@ func handleIntrospectCore(w http.ResponseWriter, r *http.Request, slug string) {
 		}
 	}
 
-	// 2. 尝试作为 JWT 校验
 	token, err := jwtLib.Parse(tokenStr, func(t *jwtLib.Token) (interface{}, error) {
-		if _, ok := t.Method.(*jwtLib.SigningMethodRSA); !ok {
-			return nil, fmt.Errorf("unexpected alg")
-		}
-		kidVal, _ := t.Header["kid"].(string)
-		pub, found := tenantPublicKeyByKid(slug, kidVal)
-		if !found {
-			return nil, fmt.Errorf("unknown kid")
-		}
-		return pub, nil
-	})
+		return keyForToken(slug, t)
+	}, jwtLib.WithValidMethods([]string{"RS256", pqc.AlgMLDSA}))
 
 	if err == nil && token.Valid {
 		if claims, ok := token.Claims.(jwtLib.MapClaims); ok {
-			writeJSON(w, http.StatusOK, map[string]interface{}{
-				"active":     true,
-				"scope":      claims["scope"],
-				"client_id":  claims["client_id"],
-				"sub":        claims["sub"],
-				"exp":        claims["exp"],
-				"iat":        claims["iat"],
-				"iss":        claims["iss"],
-				"token_type": "Bearer",
-			})
-			return
+			claimClient, _ := claims["client_id"].(string)
+			if claimClient == "" {
+				claimClient = audToString(claims["aud"])
+			}
+			iss, _ := claims["iss"].(string)
+			if claimClient == clientID && iss == buildIssuer(r, slug) {
+				writeJSON(w, http.StatusOK, map[string]interface{}{
+					"active":     true,
+					"scope":      claims["scope"],
+					"client_id":  claimClient,
+					"sub":        claims["sub"],
+					"exp":        claims["exp"],
+					"iat":        claims["iat"],
+					"iss":        claims["iss"],
+					"token_type": "Bearer",
+				})
+				return
+			}
 		}
 	}
 
@@ -1037,13 +1031,18 @@ func isAllowedPostLogoutRedirect(r *http.Request, slug, hintClientID, uri string
 	if clientID == "" && slug != "" {
 		clientID, _ = database.ClientIDForSlug(slug)
 	}
-	for _, allowed := range database.ClientPostLogoutURIs(clientID) {
-		if allowed == clean {
-			return true
+	listed := database.ClientPostLogoutURIs(clientID)
+	if len(listed) > 0 {
+		for _, allowed := range listed {
+			if allowed == clean {
+				return true
+			}
+			if au, err := url.Parse(allowed); err == nil && au.String() == u.String() {
+				return true
+			}
 		}
-		if au, err := url.Parse(allowed); err == nil && au.String() == u.String() {
-			return true
-		}
+		// 登记过白名单就只认白名单，不再退回“任意同源地址”。
+		return false
 	}
 	return strings.EqualFold(u.Host, r.Host)
 }
@@ -1057,29 +1056,23 @@ func handleLogoutCore(w http.ResponseWriter, r *http.Request, slug string) {
 	hintClientID := ""
 	if idTokenHint != "" {
 		token, err := jwtLib.Parse(idTokenHint, func(t *jwtLib.Token) (interface{}, error) {
-			// 只接受本服务 RSA 签发的令牌：不校验 alg 时 HS256 可拿公钥当
-			// 共享密钥伪造，等价于绕过签名验证。
-			if _, ok := t.Method.(*jwtLib.SigningMethodRSA); !ok {
-				return nil, fmt.Errorf("unexpected alg")
-			}
-			kidVal, _ := t.Header["kid"].(string)
-			pub, found := tenantPublicKeyByKid(slug, kidVal)
-			if !found {
-				return nil, fmt.Errorf("unknown kid")
-			}
-			return pub, nil
-		})
+			return keyForToken(slug, t)
+		}, jwtLib.WithValidMethods([]string{"RS256", pqc.AlgMLDSA}), jwtLib.WithoutClaimsValidation())
 		// 必须验签通过才采信其中的 aud/sub：否则任何人都能用未签名的
 		// 伪造 hint 注销任意应用的 refresh token，或伪造客户端身份换取
 		// 更宽松的登出跳转白名单。
 		if err == nil && token != nil && token.Valid {
 			if claims, ok := token.Claims.(jwtLib.MapClaims); ok {
-				sub, _ := claims["sub"].(string)
-				aud := audToString(claims["aud"])
-				if sub != "" && aud != "" {
-					_ = database.RevokeClientUserRefreshTokens(aud, sub)
+				if iss, _ := claims["iss"].(string); iss == buildIssuer(r, slug) {
+					sub, _ := claims["sub"].(string)
+					aud := audToString(claims["aud"])
+					provider, _ := claims["identity_provider"].(string)
+					platformID := identity.UserIDFromSubject(provider, sub)
+					if platformID != "" && aud != "" {
+						_ = database.RevokeClientUserRefreshTokens(aud, platformID)
+					}
+					hintClientID = aud
 				}
-				hintClientID = aud
 			}
 		}
 	}
@@ -1144,6 +1137,10 @@ func handleSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "会话不存在", http.StatusNotFound)
 		return
 	}
+	if !BrowserOK(r, sess) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -1192,6 +1189,10 @@ func handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "not_found"})
 		return
 	}
+	if !BrowserOK(r, sess) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "unauthorized"})
+		return
+	}
 	if time.Now().After(sess.ExpiresAt) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "expired"})
 		return
@@ -1211,17 +1212,29 @@ func handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 
 func handleSessionCallback(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.URL.Query().Get("session_id")
+	sess, exists := session.DefaultManager.GetSession(sessionID)
+	if !exists || !BrowserOK(r, sess) {
+		http.Error(w, "会话状态无效", http.StatusBadRequest)
+		return
+	}
 	authCode, sess, ok := session.DefaultManager.IssueAuthCode(sessionID)
 	if !ok {
 		http.Error(w, "会话状态无效", http.StatusBadRequest)
 		return
 	}
 
-	redirectURL := sess.RedirectURI + "?code=" + authCode
-	if sess.State != "" {
-		redirectURL += "&state=" + sess.State
+	u, err := url.Parse(sess.RedirectURI)
+	if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		http.Error(w, "会话状态无效", http.StatusBadRequest)
+		return
 	}
-	http.Redirect(w, r, redirectURL, http.StatusFound)
+	q := u.Query()
+	q.Set("code", authCode)
+	if sess.State != "" {
+		q.Set("state", sess.State)
+	}
+	u.RawQuery = q.Encode()
+	http.Redirect(w, r, u.String(), http.StatusFound)
 }
 
 func validateClient(clientID, redirectURI string) bool {
@@ -1284,13 +1297,32 @@ func trustedClientIP(r *http.Request) string {
 // getBaseURL 返回 scheme://host（不含路径），供拼接租户 Issuer 使用；
 // 仅当底层为 TLS 或可信反代下发了 X-Forwarded-Proto 时才信任 https。
 func getBaseURL(r *http.Request) string {
+	if base := strings.TrimRight(strings.TrimSpace(database.GetSetting("public_base_url", "")), "/"); base != "" {
+		if u, err := url.Parse(base); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil {
+			return u.Scheme + "://" + u.Host
+		}
+	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"
 	} else if r.Header.Get("X-Forwarded-Proto") == "https" && isTrustedProxy(r.RemoteAddr) {
 		scheme = "https"
 	}
-	return scheme + "://" + r.Host
+	host := r.Host
+	if !validIssuerHost(host) {
+		host = "localhost"
+	}
+	return scheme + "://" + host
+}
+
+func validIssuerHost(host string) bool {
+	if host == "" || len(host) > 255 || strings.ContainsAny(host, " /\\@\r\n\t") {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return host != "" && !strings.Contains(host, " ")
 }
 
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {

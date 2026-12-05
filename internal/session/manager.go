@@ -2,6 +2,9 @@ package session
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"log"
@@ -9,8 +12,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"oneauth/internal/database"
+	"oneauth/internal/identity"
 )
 
 type SessionStatus string
@@ -43,15 +48,24 @@ type AuthSession struct {
 	DeviceBrowser string
 	DeviceType    string
 	// 核销后的平台身份：Provider 标识来源平台（见 internal/identity），
-	// UserID 为该平台内的用户标识（qq 平台下即 QQ 号）。
-	// 核销前两者均为空。
-	Provider   string
-	UserID     string
-	AuthTime   int64
-	AuthCode   string
-	Status     SessionStatus
-	ExpiresAt  time.Time
-	NotifyChan chan struct{}
+	// UserID 为该平台内的用户标识（qq 平台下即 QQ 号，不是 OIDC sub）。
+	// 核销前两者均为空。DisplayName / Username 只在有平台资料时填写。
+	Provider    string
+	UserID      string
+	DisplayName string
+	Username    string
+	// BrowserSecret 绑定发起授权的浏览器。登录页、SSE 和授权码跳转
+	// 必须带回对应 Cookie，单凭 URL 里的 session_id 不能领走授权码。
+	BrowserSecret string
+	// OfficialGroup / TelegramChat 是创建会话时冻结的其它通道受众。
+	OfficialGroup        string
+	TelegramChat         string
+	TelegramAllowPrivate bool
+	AuthTime             int64
+	AuthCode             string
+	Status               SessionStatus
+	ExpiresAt            time.Time
+	NotifyChan           chan struct{}
 }
 
 // 并发约定：session 发布到 map 之后，
@@ -140,21 +154,24 @@ func randomCode(length int) (string, error) {
 }
 
 type CreateSessionOptions struct {
-	ClientID            string
-	RedirectURI         string
-	State               string
-	Nonce               string
-	Scopes              []string
-	CodeChallenge       string
-	CodeChallengeMethod string
-	GroupID             string
-	IssuerSlug          string
-	TTLSeconds          int
-	ClientIP            string
-	UserAgent           string
-	DeviceOS            string
-	DeviceBrowser       string
-	DeviceType          string
+	ClientID             string
+	RedirectURI          string
+	State                string
+	Nonce                string
+	Scopes               []string
+	CodeChallenge        string
+	CodeChallengeMethod  string
+	GroupID              string
+	OfficialGroup        string
+	TelegramChat         string
+	TelegramAllowPrivate bool
+	IssuerSlug           string
+	TTLSeconds           int
+	ClientIP             string
+	UserAgent            string
+	DeviceOS             string
+	DeviceBrowser        string
+	DeviceType           string
 }
 
 func (m *Manager) CreateSessionWithOptions(opts CreateSessionOptions) (*AuthSession, error) {
@@ -168,8 +185,17 @@ func (m *Manager) CreateSessionWithOptions(opts CreateSessionOptions) (*AuthSess
 		ttl = 180
 	}
 
+	browserSecret, err := randomToken(32)
+	if err != nil {
+		return nil, err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if m.pendingCount.Load() > 5000 {
+		return nil, errors.New("too many pending login sessions")
+	}
 
 	for i := 0; i < 100; i++ {
 		code, err := randomCode(6)
@@ -181,25 +207,29 @@ func (m *Manager) CreateSessionWithOptions(opts CreateSessionOptions) (*AuthSess
 		}
 
 		session := &AuthSession{
-			SessionID:           sessionID,
-			ClientID:            opts.ClientID,
-			RedirectURI:         opts.RedirectURI,
-			State:               opts.State,
-			Nonce:               opts.Nonce,
-			Scopes:              opts.Scopes,
-			CodeChallenge:       opts.CodeChallenge,
-			CodeChallengeMethod: opts.CodeChallengeMethod,
-			VerifyCode:          code,
-			GroupID:             opts.GroupID,
-			IssuerSlug:          opts.IssuerSlug,
-			ClientIP:            opts.ClientIP,
-			UserAgent:           opts.UserAgent,
-			DeviceOS:            opts.DeviceOS,
-			DeviceBrowser:       opts.DeviceBrowser,
-			DeviceType:          opts.DeviceType,
-			Status:              StatusPending,
-			ExpiresAt:           time.Now().Add(time.Duration(ttl) * time.Second),
-			NotifyChan:          make(chan struct{}),
+			SessionID:            sessionID,
+			ClientID:             opts.ClientID,
+			RedirectURI:          opts.RedirectURI,
+			State:                opts.State,
+			Nonce:                opts.Nonce,
+			Scopes:               opts.Scopes,
+			CodeChallenge:        opts.CodeChallenge,
+			CodeChallengeMethod:  opts.CodeChallengeMethod,
+			VerifyCode:           code,
+			GroupID:              opts.GroupID,
+			OfficialGroup:        opts.OfficialGroup,
+			TelegramChat:         opts.TelegramChat,
+			TelegramAllowPrivate: opts.TelegramAllowPrivate,
+			BrowserSecret:        browserSecret,
+			IssuerSlug:           opts.IssuerSlug,
+			ClientIP:             opts.ClientIP,
+			UserAgent:            opts.UserAgent,
+			DeviceOS:             opts.DeviceOS,
+			DeviceBrowser:        opts.DeviceBrowser,
+			DeviceType:           opts.DeviceType,
+			Status:               StatusPending,
+			ExpiresAt:            time.Now().Add(time.Duration(ttl) * time.Second),
+			NotifyChan:           make(chan struct{}),
 		}
 
 		m.sessions[sessionID] = session
@@ -238,47 +268,62 @@ func isNumericIdentity(s string) bool {
 	return true
 }
 
-// VerifyCode 把验证码核销为平台身份并绑定到会话。provider 标识核销通道
-// 来源（当前仅 identity.ProviderQQ，新平台接入各自通道时传自己的标识）。
-// groupID 为消息来源群号，必须与会话绑定的 GroupID 一致才允许核销。
+// RedeemRequest 是一条已经通过适配器鉴权的核销请求。
+type RedeemRequest struct {
+	Provider    string
+	Code        string
+	UserID      string
+	Audience    string
+	Private     bool
+	DisplayName string
+	Username    string
+}
+
+// VerifyCode 保留 OneBot 的调用方式：来源群必须等于会话绑定的 QQ 群。
 func (m *Manager) VerifyCode(provider, code, userID, groupID string) (*AuthSession, bool) {
+	if provider == "" {
+		provider = identity.ProviderQQ
+	}
+	return m.Redeem(RedeemRequest{
+		Provider: provider,
+		Code:     code,
+		UserID:   userID,
+		Audience: groupID,
+	})
+}
+
+// Redeem 按平台规则核销验证码。QQ 群、官方机器人群和 Telegram
+// 会话受众互不通用，身份标识也按平台收口，避免把 openid 或
+// Telegram id 写成 QQ 号。
+func (m *Manager) Redeem(req RedeemRequest) (*AuthSession, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	session, exists := m.codeIndex[code]
+	session, exists := m.codeIndex[req.Code]
 	if !exists {
 		return nil, false
 	}
-
 	if time.Now().After(session.ExpiresAt) || session.Status != StatusPending {
 		return nil, false
 	}
-
-	// 群号必须与会话绑定的群一致：应用级群绑定后，不同应用的验证码
-	// 只能在各自绑定的群内核销，防止跨群冒用。
-	if session.GroupID == "" || groupID != session.GroupID {
+	if !audienceMatches(session, req) || !identityAllowed(req) {
 		return nil, false
 	}
 
-	// 身份是信任边界：userID 会原样成为 id_token 的 sub，绝不接受
-	// 非纯数字身份。OneBot 层已有 numericID 收敛，这里再挡一道，
-	// 防止其他调用方把注入载荷带进签发的身份断言。
-	if !isNumericIdentity(userID) || !isNumericIdentity(groupID) {
-		return nil, false
-	}
-
-	session.Provider = provider
-	session.UserID = userID
+	session.Provider = req.Provider
+	session.UserID = req.UserID
+	session.DisplayName = cleanLabel(req.DisplayName)
+	session.Username = cleanLabel(req.Username)
 	session.AuthTime = time.Now().Unix()
 	session.Status = StatusVerified
 	m.totalVerified.Add(1)
 	m.pendingCount.Add(-1)
 	m.verifiedCount.Add(1)
 
-	delete(m.codeIndex, code)
+	delete(m.codeIndex, req.Code)
 	close(session.NotifyChan)
 
-	// 记录审计日志：关联真实 IP、设备信息与 QQ 号
+	subject := identity.Subject(identity.Identity{Provider: req.Provider, UserID: req.UserID})
 	go func(s AuthSession, uid string) {
 		_ = database.RecordAuditLog(
 			s.SessionID,
@@ -290,9 +335,94 @@ func (m *Manager) VerifyCode(provider, code, userID, groupID string) (*AuthSessi
 			s.DeviceBrowser,
 			s.DeviceType,
 		)
-	}(*session, userID)
+	}(*session, subject)
 
 	return session, true
+}
+
+func audienceMatches(session *AuthSession, req RedeemRequest) bool {
+	switch req.Provider {
+	case identity.ProviderQQ:
+		return session.GroupID != "" && req.Audience == session.GroupID
+	case identity.ProviderQQOfficial:
+		return session.OfficialGroup != "" && req.Audience == session.OfficialGroup
+	case identity.ProviderTelegram:
+		if req.Private {
+			return session.TelegramAllowPrivate
+		}
+		return session.TelegramChat != "" && req.Audience == session.TelegramChat
+	default:
+		return false
+	}
+}
+
+func identityAllowed(req RedeemRequest) bool {
+	switch req.Provider {
+	case identity.ProviderQQ:
+		return isNumericIdentity(req.UserID) && isNumericIdentity(req.Audience)
+	case identity.ProviderQQOfficial:
+		return isOpaqueID(req.UserID) && isOpaqueID(req.Audience)
+	case identity.ProviderTelegram:
+		if !isNumericIdentity(req.UserID) {
+			return false
+		}
+		if req.Private {
+			return true
+		}
+		return isTelegramChat(req.Audience)
+	default:
+		return false
+	}
+}
+
+func isOpaqueID(s string) bool {
+	if len(s) < 4 || len(s) > 128 {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isTelegramChat(s string) bool {
+	if s == "" || len(s) > 32 {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		i = 1
+	}
+	if i >= len(s) {
+		return false
+	}
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func cleanLabel(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.ContainsAny(s, "\r\n\t<>") {
+		return ""
+	}
+	if utf8.RuneCountInString(s) > 64 {
+		return string([]rune(s)[:64])
+	}
+	return s
+}
+
+func randomToken(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
 func (m *Manager) IssueAuthCode(sessionID string) (string, *AuthSession, bool) {
@@ -322,17 +452,37 @@ func (m *Manager) IssueAuthCode(sessionID string) (string, *AuthSession, bool) {
 	return authCode, session, true
 }
 
-func (m *Manager) ExchangeCode(authCode string) (*AuthSession, bool) {
+// CodeUse 是兑换授权码时必须同时成立的绑定。任何一项不匹配都不消费授权码，
+// 避免旁路请求把合法客户端的码烧掉；PKCE 失败则消费，阻止在线穷举 verifier。
+type CodeUse struct {
+	ClientID     string
+	RedirectURI  string
+	IssuerSlug   string
+	CodeVerifier string
+}
+
+func (m *Manager) ConsumeAuthorizationCode(authCode string, use CodeUse) (*AuthSession, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	session, exists := m.authCodeIndex[authCode]
-	if !exists {
-		return nil, false
+	sess, exists := m.authCodeIndex[authCode]
+	if !exists || time.Now().After(sess.ExpiresAt) {
+		return nil, "invalid_grant"
 	}
-
+	if sess.ClientID != use.ClientID || sess.RedirectURI != use.RedirectURI || sess.IssuerSlug != use.IssuerSlug {
+		return nil, "invalid_grant"
+	}
+	if sess.CodeChallenge != "" {
+		sum := sha256.Sum256([]byte(use.CodeVerifier))
+		got := base64.RawURLEncoding.EncodeToString(sum[:])
+		if use.CodeVerifier == "" || len(got) != len(sess.CodeChallenge) || subtle.ConstantTimeCompare([]byte(got), []byte(sess.CodeChallenge)) != 1 {
+			delete(m.authCodeIndex, authCode)
+			sess.AuthCode = ""
+			return nil, "invalid_grant"
+		}
+	}
 	delete(m.authCodeIndex, authCode)
-	return session, true
+	return sess, ""
 }
 
 func (m *Manager) GetSession(sessionID string) (*AuthSession, bool) {
@@ -445,8 +595,8 @@ func (m *Manager) SaveStateToDB() error {
 
 	stmt, err := tx.Prepare(`
 		INSERT INTO transient_sessions_backup 
-		(session_id, client_id, redirect_uri, state, code_challenge, verify_code, group_id, provider, user_id, auth_code, status, expires_at, nonce, scopes, code_challenge_method, issuer_slug, auth_time)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(session_id, client_id, redirect_uri, state, code_challenge, verify_code, group_id, provider, user_id, auth_code, status, expires_at, nonce, scopes, code_challenge_method, issuer_slug, auth_time, browser_secret, official_group, telegram_chat, telegram_allow_private, display_name, username)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return err
@@ -457,12 +607,18 @@ func (m *Manager) SaveStateToDB() error {
 	for _, sess := range m.sessions {
 		if now.Before(sess.ExpiresAt) {
 			scopesStr := strings.Join(sess.Scopes, " ")
+			allowPrivate := "false"
+			if sess.TelegramAllowPrivate {
+				allowPrivate = "true"
+			}
 			_, err := stmt.Exec(
 				sess.SessionID, sess.ClientID, sess.RedirectURI, sess.State,
 				sess.CodeChallenge, sess.VerifyCode, sess.GroupID,
 				sess.Provider, sess.UserID, sess.AuthCode,
 				string(sess.Status), sess.ExpiresAt,
 				sess.Nonce, scopesStr, sess.CodeChallengeMethod, sess.IssuerSlug, sess.AuthTime,
+				sess.BrowserSecret, sess.OfficialGroup, sess.TelegramChat, allowPrivate,
+				sess.DisplayName, sess.Username,
 			)
 			if err != nil {
 				log.Printf("[无感更新] 会话备份写入异常，回滚事务: %v", err)
@@ -488,7 +644,10 @@ func (m *Manager) RestoreStateFromDB() (int, error) {
 		SELECT session_id, client_id, redirect_uri, state, code_challenge, verify_code, 
 		       group_id, provider, user_id, auth_code, status, expires_at,
 		       COALESCE(nonce, ''), COALESCE(scopes, ''), COALESCE(code_challenge_method, ''),
-		       COALESCE(issuer_slug, ''), COALESCE(auth_time, 0)
+		       COALESCE(issuer_slug, ''), COALESCE(auth_time, 0),
+		       COALESCE(browser_secret, ''), COALESCE(official_group, ''),
+		       COALESCE(telegram_chat, ''), COALESCE(telegram_allow_private, ''),
+		       COALESCE(display_name, ''), COALESCE(username, '')
 		FROM transient_sessions_backup
 		WHERE expires_at > CURRENT_TIMESTAMP
 	`)
@@ -505,7 +664,7 @@ func (m *Manager) RestoreStateFromDB() (int, error) {
 		var s AuthSession
 		var statusStr string
 		var expiresAt time.Time
-		var nonce, scopesStr, method, slug string
+		var nonce, scopesStr, method, slug, allowPrivate string
 		var authTime int64
 		if err := rows.Scan(
 			&s.SessionID, &s.ClientID, &s.RedirectURI, &s.State,
@@ -513,9 +672,12 @@ func (m *Manager) RestoreStateFromDB() (int, error) {
 			&s.Provider, &s.UserID, &s.AuthCode,
 			&statusStr, &expiresAt,
 			&nonce, &scopesStr, &method, &slug, &authTime,
+			&s.BrowserSecret, &s.OfficialGroup, &s.TelegramChat, &allowPrivate,
+			&s.DisplayName, &s.Username,
 		); err != nil {
 			continue
 		}
+		s.TelegramAllowPrivate = allowPrivate == "true"
 
 		s.Status = SessionStatus(statusStr)
 		s.ExpiresAt = expiresAt
